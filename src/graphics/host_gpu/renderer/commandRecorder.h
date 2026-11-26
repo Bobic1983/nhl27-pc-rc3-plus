@@ -6,7 +6,9 @@
 #include "common/spscQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -15,6 +17,35 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+class CommandRecorder;
+
+// D2d (KYTY_PERF_GPU_TIMING=4): while a hang armed the timer, every emulator operation recorded
+// between two game commands gets its own GPU segment ("op-copy-image", "op-barrier", ...).
+// g_emu_op_armed is only true while armed in mode 4, so the check costs one relaxed load otherwise.
+// Defined in commandScheduler.cpp.
+extern std::atomic<bool> g_emu_op_armed;
+void                     EmuOpMarkSlow(const CommandRecorder& cmd, const char* op, uint64_t a, uint64_t b);
+inline thread_local uint64_t t_emu_last_compute_pipeline = 0;
+// D2e: the hang timer's own serializing barrier is not an operation of its own.
+inline thread_local bool t_emu_op_quiet = false;
+// D2e: which recording targets (CommandRecorder::Key()) are inside a render pass, so the hang timer
+// never puts a barrier there. Only tracked in mode 4. Defined in commandScheduler.cpp.
+void EmuNoteRendering(const void* key, bool inside);
+inline void EmuOpMark(const CommandRecorder& cmd, const char* op, uint64_t a, uint64_t b) {
+	if (g_emu_op_armed.load(std::memory_order_relaxed) && !t_emu_op_quiet) {
+		EmuOpMarkSlow(cmd, op, a, b);
+	}
+}
+// width | height << 16 | depth << 32 | count << 48 (each clamped to 16 bits)
+inline uint64_t EmuOpExtent(uint32_t w, uint32_t h, uint32_t d, uint32_t count) {
+	const auto c = [](uint32_t v) { return static_cast<uint64_t>(v > 0xffffu ? 0xffffu : v); };
+	return c(w) | (c(h) << 16u) | (c(d) << 32u) | (c(count) << 48u);
+}
+template <typename Handle>
+inline uint64_t EmuOpHandle(Handle handle) {
+	return reinterpret_cast<uint64_t>(static_cast<typename Handle::CType>(handle));
+}
 
 // A linear buffer of Vulkan commands recorded on one thread and replayed into a command buffer
 // later, possibly on another thread. Every command is a trivially copyable callable stored in a
@@ -249,6 +280,9 @@ public:
 	}
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+		if (bind_point == vk::PipelineBindPoint::eCompute) {
+			t_emu_last_compute_pipeline = EmuOpHandle(pipeline);
+		}
 		if (m_stream == nullptr) {
 			m_direct.bindPipeline(bind_point, pipeline);
 			return;
@@ -272,6 +306,7 @@ public:
 	void beginRendering(const vk::RenderingInfo& rendering) const;
 	void beginRendering(const vk::RenderingInfo* rendering) const { beginRendering(*rendering); }
 	void endRendering() const {
+		EmuNoteRendering(Key(), false);
 		if (m_stream == nullptr) {
 			m_direct.endRendering();
 			return;
@@ -280,6 +315,7 @@ public:
 	}
 
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
+		EmuOpMark(*this, "op-dispatch", EmuOpExtent(x, y, z, 1), t_emu_last_compute_pipeline);
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
 			return;
@@ -287,6 +323,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.dispatch(x, y, z); });
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+		EmuOpMark(*this, "op-dispatch-indirect", 0, t_emu_last_compute_pipeline);
 		if (m_stream == nullptr) {
 			m_direct.dispatchIndirect(buffer, offset);
 			return;
@@ -431,6 +468,7 @@ public:
 	}
 	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                uint32_t value) const {
+		EmuOpMark(*this, "op-fill-buffer", size, EmuOpHandle(buffer));
 		if (m_stream == nullptr) {
 			m_direct.fillBuffer(buffer, offset, size, value);
 			return;

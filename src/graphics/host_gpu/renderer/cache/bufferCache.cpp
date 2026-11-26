@@ -9,6 +9,8 @@
 #include "common/profiler.h"
 #include "common/runtimeFlags.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/d2iDiag.h"
+#include "graphics/guest_gpu/d2jDiag.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -41,6 +43,431 @@
 #endif
 
 namespace Libs::Graphics {
+
+// D2h (21.11.2026, measurement only): the last GPU buffer write that covered the argument record
+// of a guarded indirect dispatch. When the dispatch guard zeroes counts (NHL27GUARD), the report
+// line NHL27GUARDSRC names that writer (shader hash, binding kind, written range, tick), or none:
+// then the counts came through another path (image, CP write, DMA). KYTY_D2H_ARGS=0 turns it off.
+namespace D2hArgs {
+// D2i (21.11.2026): D2h printed only the last writer up to the report, which can come after the
+// dispatch that read the counts. Each entry now keeps its last 16 events in execution order:
+// writes (W) and guarded dispatches reading the record (R), with guest queue (0 = graphics,
+// 0x20+ = async compute), operation sequence, tick and a global event number. Printed as
+// NHL27GUARDHIST after each NHL27GUARDSRC line.
+struct Event {
+	uint64_t    number = 0; // global event order
+	uint64_t    seq    = 0; // operation sequence of the execution thread
+	uint64_t    hash   = 0;
+	const char* kind   = nullptr;
+	uint64_t    begin  = 0;
+	uint64_t    end    = 0;
+	uint64_t    tick   = 0;
+	int         queue  = -1;
+	bool        read   = false;
+	uint64_t    mark   = 0; // D2j: dispatch ring position when the read happened
+};
+constexpr size_t HistorySize = 32; // D2k: 16 -> 32 (CPU faults and uploads are events too)
+uint64_t         g_event_number = 0; // under g_mutex
+struct Entry {
+	std::array<Event, HistorySize> history {};
+	uint32_t                       history_count = 0;
+	void Push(const Event& event) {
+		history[history_count % HistorySize] = event;
+		history_count++;
+	}
+	uint64_t    args        = 0;
+	uint64_t    consumer    = 0;
+	uint64_t    seen_tick   = 0;
+	uint64_t    buf_base    = 0;
+	uint64_t    buf_size    = 0;
+	bool        gpu_mod     = false;
+	uint64_t    w_hash      = 0;
+	const char* w_kind      = nullptr;
+	uint64_t    w_begin     = 0;
+	uint64_t    w_end       = 0;
+	uint64_t    w_tick      = 0;
+	uint32_t    w_count     = 0;
+	uint64_t    p_hash      = 0; // the writer before the last one
+	const char* p_kind      = nullptr;
+	uint64_t    p_begin     = 0;
+	uint64_t    p_end       = 0;
+};
+constexpr size_t      MaxEntries = 64;
+std::mutex            g_mutex;
+std::vector<Entry>    g_entries;
+size_t                g_next = 0;
+std::atomic<uint64_t> g_min {UINT64_MAX};
+std::atomic<uint64_t> g_max {0};
+bool Enabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_D2H_ARGS");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+} // namespace D2hArgs
+
+// D2j (21.11.2026, measurement only): a ring of every compute dispatch the emulator was handed, with
+// what it did with it (executed, or which early return dropped it), plus dispatch packets the
+// command processor skipped (predication, COND_EXEC). When the dispatch guard reports an argument
+// record, NHL27D2JWIN / NHL27D2JDIFF / NHL27D2JSKIP compare the windows between the consumer's
+// reads: which dispatches ran in the good windows but not in the bad one, and what was dropped.
+// KYTY_D2J=0 turns it off.
+namespace D2j {
+struct Record {
+	uint64_t number  = 0;
+	uint64_t hash    = 0;
+	uint64_t cs_addr = 0;
+	uint64_t args    = 0;
+	uint64_t tick    = 0;
+	uint32_t g[3]    = {};
+	int16_t  queue   = -1;
+	uint8_t  kind    = 0;
+	uint8_t  outcome = 0;
+	bool     writes  = false;
+};
+constexpr size_t      RingSize = size_t {1} << 17u;
+std::mutex            g_ring_mutex;
+std::vector<Record>   g_ring;
+std::atomic<uint64_t> g_count {0};
+const char* const     KindNames[]    = {"direct", "indirect", "ind-cpuargs", "cp-dispatch", "cp-condexec"};
+const char* const     OutcomeNames[] = {"executed", "zero-groups", "null-shader", "bad-shader", "fill-or-clear",
+                                        "dbg-skip",  "ind-cpu-zero", "pred-skip",  "cond-skip",  "early-other"};
+bool Enabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_D2J");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+} // namespace D2j
+
+static void D2hNoteWrite(uint64_t vaddr, uint64_t size, const char* kind, uint64_t hash, uint64_t tick,
+                         bool gpu_writer);
+
+// D2k: CPU-side events on watched argument records (write faults, uploads of CPU-written bytes),
+// added to NHL27GUARDHIST. The hash field of such an event holds the group counts the backing
+// store (CPU side) had at that moment: x | y << 32 (z is printed by the report as before).
+// Declared in d2jDiag.h.
+void D2kNoteCpuEvent(uint64_t vaddr, uint64_t size, const char* kind) {
+	D2hNoteWrite(vaddr, size, kind, 0, 0, false);
+}
+
+uint64_t D2jCurrentNumber() {
+	return D2j::g_count.load(std::memory_order_relaxed);
+}
+
+void D2jNoteDispatch(uint8_t kind, uint8_t outcome, uint64_t cs_addr, uint64_t hash, uint32_t gx, uint32_t gy,
+                     uint32_t gz, uint64_t args, bool writes, uint64_t tick, int queue) {
+	using namespace D2j;
+	if (!Enabled()) {
+		return;
+	}
+	std::scoped_lock lock(g_ring_mutex);
+	if (g_ring.empty()) {
+		g_ring.resize(RingSize);
+	}
+	const uint64_t number = g_count.load(std::memory_order_relaxed);
+	auto&          r      = g_ring[number % RingSize];
+	r                     = {.number  = number,
+	                         .hash    = hash,
+	                         .cs_addr = cs_addr,
+	                         .args    = args,
+	                         .tick    = tick,
+	                         .g       = {gx, gy, gz},
+	                         .queue   = static_cast<int16_t>(queue),
+	                         .kind    = kind,
+	                         .outcome = outcome,
+	                         .writes  = writes};
+	g_count.store(number + 1, std::memory_order_relaxed);
+}
+
+// Prints the D2j comparison for one watched record; called with D2hArgs::g_mutex held.
+static void D2jReport(uint64_t args, const D2hArgs::Entry& e) {
+	using namespace D2j;
+	if (!Enabled()) {
+		return;
+	}
+	// Up to 3 reports per argument record, 30 in all: the storm repeats the same picture.
+	static std::unordered_map<uint64_t, uint32_t> per_args;
+	static uint32_t                                total = 0;
+	if (total >= 30 || per_args[args] >= 3) {
+		return;
+	}
+	per_args[args]++;
+	total++;
+	// The consumer's reads in the history, oldest first.
+	std::vector<const D2hArgs::Event*> reads;
+	const uint32_t count = std::min<uint32_t>(e.history_count, D2hArgs::HistorySize);
+	for (uint32_t i = 0; i < count; i++) {
+		const auto& h = e.history[(e.history_count - count + i) % D2hArgs::HistorySize];
+		if (h.read) {
+			reads.push_back(&h);
+		}
+	}
+	std::scoped_lock lock(g_ring_mutex);
+	const uint64_t now = g_count.load(std::memory_order_relaxed);
+	if (reads.size() < 2 || g_ring.empty()) {
+		std::printf("NHL27D2JWIN: args=0x%016" PRIx64 " reads=%zu ring=%" PRIu64 " (no window)\n", args, reads.size(), now);
+		std::fflush(stdout);
+		return;
+	}
+	struct Window {
+		uint64_t                                begin = 0, end = 0;
+		bool                                    truncated = false;
+		std::unordered_map<uint64_t, uint32_t> executed; // key: hash, or cs address when no hash
+		std::map<uint32_t, uint32_t>            dropped;  // outcome -> count
+		uint32_t                                total = 0, async = 0;
+	};
+	std::vector<Window> windows;
+	for (size_t i = 0; i + 1 < reads.size(); i++) {
+		Window w;
+		w.begin = reads[i]->mark;
+		w.end   = reads[i + 1]->mark;
+		if (w.end <= w.begin) {
+			continue;
+		}
+		if (now - w.begin > RingSize) {
+			w.truncated = true;
+			w.begin     = now - RingSize;
+		}
+		for (uint64_t n = w.begin; n < w.end; n++) {
+			const auto& r = g_ring[n % RingSize];
+			if (r.number != n) {
+				continue;
+			}
+			w.total++;
+			if (r.queue >= 0x20) {
+				w.async++;
+			}
+			if (r.outcome == 0) {
+				w.executed[r.hash != 0 ? r.hash : r.cs_addr]++;
+			} else {
+				w.dropped[r.outcome]++;
+			}
+		}
+		windows.push_back(std::move(w));
+	}
+	for (size_t i = 0; i < windows.size(); i++) {
+		const auto& w = windows[i];
+		char        dropped[512];
+		size_t      used = 0;
+		dropped[0]       = '\0';
+		for (const auto& [outcome, n]: w.dropped) {
+			if (used < sizeof(dropped) - 40) {
+				used += static_cast<size_t>(std::snprintf(dropped + used, sizeof(dropped) - used, " %s=%u",
+				                                          outcome < std::size(OutcomeNames) ? OutcomeNames[outcome] : "?", n));
+			}
+		}
+		std::printf("NHL27D2JWIN: args=0x%016" PRIx64 " win=%zu/%zu ring=[%" PRIu64 ",%" PRIu64 ")%s dispatches=%u async=%u "
+		            "distinct=%zu dropped:%s\n",
+		            args, i + 1, windows.size(), w.begin, w.end, w.truncated ? " truncated" : "", w.total, w.async,
+		            w.executed.size(), used == 0 ? " none" : dropped);
+	}
+	// Shaders whose executed count differs between the windows (the last window is the newest).
+	std::unordered_map<uint64_t, bool> keys;
+	for (const auto& w: windows) {
+		for (const auto& [key, n]: w.executed) {
+			keys[key] = true;
+		}
+	}
+	std::vector<std::pair<uint64_t, std::vector<uint32_t>>> diffs;
+	for (const auto& [key, unused]: keys) {
+		std::vector<uint32_t> counts;
+		uint32_t              lo = UINT32_MAX, hi = 0;
+		for (const auto& w: windows) {
+			const auto it = w.executed.find(key);
+			const auto n  = it == w.executed.end() ? 0u : it->second;
+			counts.push_back(n);
+			lo = std::min(lo, n);
+			hi = std::max(hi, n);
+		}
+		if (lo != hi) {
+			diffs.emplace_back(key, std::move(counts));
+		}
+	}
+	// Absent somewhere first, then by spread.
+	std::sort(diffs.begin(), diffs.end(), [](const auto& a, const auto& b) {
+		const auto zero_a = std::count(a.second.begin(), a.second.end(), 0u);
+		const auto zero_b = std::count(b.second.begin(), b.second.end(), 0u);
+		if ((zero_a != 0) != (zero_b != 0)) {
+			return zero_a != 0;
+		}
+		const auto spread = [](const std::vector<uint32_t>& c) {
+			return *std::max_element(c.begin(), c.end()) - *std::min_element(c.begin(), c.end());
+		};
+		return spread(a.second) > spread(b.second);
+	});
+	char   line[2048];
+	size_t used = static_cast<size_t>(std::snprintf(line, sizeof(line), "NHL27D2JDIFF: args=0x%016" PRIx64 " varying=%zu |",
+	                                                 args, diffs.size()));
+	for (size_t i = 0; i < diffs.size() && i < 32 && used < sizeof(line) - 120; i++) {
+		used += static_cast<size_t>(std::snprintf(line + used, sizeof(line) - used, " %016" PRIx64 "=", diffs[i].first));
+		for (size_t k = 0; k < diffs[i].second.size() && used < sizeof(line) - 16; k++) {
+			used += static_cast<size_t>(std::snprintf(line + used, sizeof(line) - used, "%s%u", k == 0 ? "" : "/",
+			                                          diffs[i].second[k]));
+		}
+		used += static_cast<size_t>(std::snprintf(line + used, sizeof(line) - used, ";"));
+	}
+	std::printf("%s\n", line);
+	// Dropped dispatches of the newest window, and of the window before it.
+	const uint64_t from = windows.size() >= 2 ? windows[windows.size() - 2].begin : windows.back().begin;
+	uint32_t       shown = 0;
+	for (uint64_t n = from; n < windows.back().end && shown < 24; n++) {
+		const auto& r = g_ring[n % RingSize];
+		if (r.number != n || r.outcome == 0) {
+			continue;
+		}
+		shown++;
+		std::printf("NHL27D2JSKIP: args=0x%016" PRIx64 " n=%" PRIu64 " %s %s q=0x%x hash=%016" PRIx64 " cs=0x%" PRIx64
+		            " groups=%ux%ux%u ind_args=0x%" PRIx64 " tick=%" PRIu64 "\n",
+		            args, r.number, r.kind < std::size(KindNames) ? KindNames[r.kind] : "?",
+		            r.outcome < std::size(OutcomeNames) ? OutcomeNames[r.outcome] : "?", static_cast<unsigned>(r.queue),
+		            r.hash, r.cs_addr, r.g[0], r.g[1], r.g[2], r.args, r.tick);
+	}
+	std::fflush(stdout);
+}
+
+void D2hWatchArgs(uint64_t args, uint64_t consumer, uint64_t tick, uint64_t buf_base, uint64_t buf_size,
+                  bool gpu_modified) {
+	using namespace D2hArgs;
+	if (!Enabled()) {
+		return;
+	}
+	std::scoped_lock lock(g_mutex);
+	const Event read_event {.number = ++g_event_number,
+	                        .seq    = D2iCurrentSequence(),
+	                        .hash   = consumer,
+	                        .kind   = "dispatch",
+	                        .begin  = args,
+	                        .end    = args + 12,
+	                        .tick   = tick,
+	                        .queue  = D2iCurrentQueue(),
+	                        .read   = true,
+	                        .mark   = D2jCurrentNumber()};
+	for (auto& e: g_entries) {
+		if (e.args == args) {
+			e.consumer  = consumer;
+			e.seen_tick = tick;
+			e.buf_base  = buf_base;
+			e.buf_size  = buf_size;
+			e.gpu_mod   = gpu_modified;
+			e.Push(read_event);
+			return;
+		}
+	}
+	Entry fresh {};
+	fresh.Push(read_event);
+	fresh.args      = args;
+	fresh.consumer  = consumer;
+	fresh.seen_tick = tick;
+	fresh.buf_base  = buf_base;
+	fresh.buf_size  = buf_size;
+	fresh.gpu_mod   = gpu_modified;
+	if (g_entries.size() < MaxEntries) {
+		g_entries.push_back(fresh);
+	} else {
+		g_entries[g_next] = fresh;
+		g_next            = (g_next + 1) % MaxEntries;
+	}
+	uint64_t lo = UINT64_MAX, hi = 0;
+	for (const auto& e: g_entries) {
+		lo = std::min(lo, e.args);
+		hi = std::max(hi, e.args + 12);
+	}
+	g_min.store(lo, std::memory_order_relaxed);
+	g_max.store(hi, std::memory_order_relaxed);
+}
+
+static void D2hNoteWrite(uint64_t vaddr, uint64_t size, const char* kind, uint64_t hash, uint64_t tick,
+                         bool gpu_writer) {
+	using namespace D2hArgs;
+	if (vaddr + size <= g_min.load(std::memory_order_relaxed) || vaddr >= g_max.load(std::memory_order_relaxed)) {
+		return;
+	}
+	std::scoped_lock lock(g_mutex);
+	const int      queue  = D2iCurrentQueue();
+	const uint64_t seq    = D2iCurrentSequence();
+	for (auto& e: g_entries) {
+		if (vaddr < e.args + 12 && e.args < vaddr + size) {
+			if (!gpu_writer) {
+				// D2k: the CPU-side counts (backing store, never protected) at this moment.
+				uint32_t counts[3] {};
+				if (Libs::LibKernel::Memory::TryReadBacking(e.args, counts, sizeof(counts))) {
+					hash = counts[0] | (static_cast<uint64_t>(counts[1]) << 32u);
+				}
+			}
+			e.Push({.number = ++g_event_number,
+			        .seq    = seq,
+			        .hash   = hash,
+			        .kind   = kind,
+			        .begin  = vaddr,
+			        .end    = vaddr + size,
+			        .tick   = tick,
+			        .queue  = queue,
+			        .read   = false});
+			if (!gpu_writer) {
+				continue; // D2k: CPU-side events go into the history only, not into writer=
+			}
+			if (e.w_hash != hash || e.w_kind != kind) {
+				e.p_hash  = e.w_hash;
+				e.p_kind  = e.w_kind;
+				e.p_begin = e.w_begin;
+				e.p_end   = e.w_end;
+			}
+			e.w_hash  = hash;
+			e.w_kind  = kind;
+			e.w_begin = vaddr;
+			e.w_end   = vaddr + size;
+			e.w_tick  = tick;
+			e.w_count++;
+		}
+	}
+}
+
+void D2hReportArgs(uint64_t args, uint64_t current_tick) {
+	using namespace D2hArgs;
+	if (!Enabled()) {
+		return;
+	}
+	static std::atomic<uint32_t> lines {0};
+	if (lines.fetch_add(1, std::memory_order_relaxed) >= 400) {
+		return;
+	}
+	std::scoped_lock lock(g_mutex);
+	for (const auto& e: g_entries) {
+		if (e.args != args) {
+			continue;
+		}
+		std::printf("NHL27GUARDSRC: args=0x%016" PRIx64 " consumer=%016" PRIx64 " buffer=0x%" PRIx64 "+0x%" PRIx64
+		            " gpu_modified=%d seen_tick=%" PRIu64 " now=%" PRIu64 " writer=%s %016" PRIx64
+		            " [0x%" PRIx64 ",0x%" PRIx64 ") tick=%" PRIu64 " writes=%u before=%s %016" PRIx64
+		            " [0x%" PRIx64 ",0x%" PRIx64 ")\n",
+		            e.args, e.consumer, e.buf_base, e.buf_size, e.gpu_mod ? 1 : 0, e.seen_tick, current_tick,
+		            e.w_kind != nullptr ? e.w_kind : "none", e.w_hash, e.w_begin, e.w_end, e.w_tick, e.w_count,
+		            e.p_kind != nullptr ? e.p_kind : "none", e.p_hash, e.p_begin, e.p_end);
+		// D2i: the history, oldest first.
+		char   line[8192];
+		size_t used = static_cast<size_t>(std::snprintf(line, sizeof(line), "NHL27GUARDHIST: args=0x%016" PRIx64 " now_event=%" PRIu64
+		                                                                   " now_queue=0x%x now_seq=%" PRIu64 " |",
+		                                                  e.args, g_event_number, static_cast<unsigned>(D2iCurrentQueue()),
+		                                                  D2iCurrentSequence()));
+		const uint32_t count = std::min<uint32_t>(e.history_count, HistorySize);
+		for (uint32_t i = 0; i < count && used < sizeof(line) - 200; i++) {
+			const auto& h = e.history[(e.history_count - count + i) % HistorySize];
+			used += static_cast<size_t>(std::snprintf(
+			    line + used, sizeof(line) - used, " #%" PRIu64 " %s q=0x%x seq=%" PRIu64 " tick=%" PRIu64 " %s %016" PRIx64 " [0x%" PRIx64 ",+0x%" PRIx64 ");",
+			    h.number, h.read ? "R" : "W", static_cast<unsigned>(h.queue), h.seq, h.tick, h.kind != nullptr ? h.kind : "?",
+			    h.hash, h.begin, h.end - h.begin));
+		}
+		std::printf("%s\n", line);
+		std::fflush(stdout);
+		D2jReport(args, e);
+		return;
+	}
+	std::printf("NHL27GUARDSRC: args=0x%016" PRIx64 " not watched (evicted)\n", args);
+	std::fflush(stdout);
+}
 
 namespace {
 
@@ -1703,6 +2130,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, ReadC
 		     vaddr, size);
 	}
 	FrameBreakdown::FaultTimer fault_readmem_timer(FrameBreakdown::g_fault_cost.readmem_ns);
+	const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Cause::Read); // D2d
 	// The pipelined command processor counts as the GPU: its faults (PM4 and register data next to
 	// GPU-written bytes) are served after the operations it emitted, and the sync download waits
 	// only for the writer's submission (KYTY_READBACK_QUEUE). The asynchronous guest-read path
@@ -1947,7 +2375,29 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, ReadC
 			break;
 		}
 		m_scheduler.WaitSubmitted(retry_tick);
-		m_scheduler.GetMasterSemaphore().Wait(retry_tick);
+		// D2f (from duy64/KytyPS5-nhl #212, commit 0ee5219a0): a retry wait that outlives 25 ms
+		// force-submits the open command buffer once. Otherwise reads wait for ticks, ticks wait for
+		// game progress and the game threads are the ones waiting: a low-fps loop until Instant
+		// Replay/pause. The gate only fires for !on_gpu callers, so the waiting thread is never the
+		// execution thread and the Flush cannot wait on it. KYTY_RDESCAPE=0 turns it off.
+		static const bool rd_escape = [] {
+			const char* value = std::getenv("KYTY_RDESCAPE");
+			return value == nullptr || value[0] != '0';
+		}();
+		constexpr uint64_t kRetryWaitBudgetNs = 25000000;
+		auto&              master             = m_scheduler.GetMasterSemaphore();
+		if (rd_escape && !master.WaitFor(retry_tick, kRetryWaitBudgetNs)) {
+			static std::atomic<uint32_t> escape_lines {0};
+			if (escape_lines.fetch_add(1, std::memory_order_relaxed) < 200) {
+				std::printf("NHL27RDESCAPE: vaddr=0x%016" PRIx64 " tick=%" PRIu64 " current=%" PRIu64
+				            " attempt=%u budget_ms=25\n",
+				            vaddr, retry_tick, m_scheduler.CurrentTick(), attempt);
+				std::fflush(stdout);
+			}
+			m_scheduler.Context().GetGpu().SendUrgentCommandSync([this] { m_scheduler.Flush(); });
+			m_scheduler.WaitSubmitted(retry_tick);
+		}
+		master.Wait(retry_tick);
 	}
 	if (async_tick != 0) {
 		m_scheduler.WaitPriorityOperations(async_tick);
@@ -2117,6 +2567,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 		    total_size += bytes;
 		    FrameBreakdown::BdaBatchNoteUpload(address, bytes);
+		    D2kNoteCpuEvent(address, bytes, "cpu-upload"); // D2k
 	    },
 	    [&]() noexcept {
 		    FrameBreakdown::Timer stage_timer(bs.sb_stage_ns[bi], bon);
@@ -2356,6 +2807,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (is_written) {
 		buffer.last_write_tick = m_scheduler.CurrentTick();
 		RangeTicks::Note(vaddr, size, buffer.last_write_tick);
+		D2hNoteWrite(vaddr, size, m_writer_kind, m_writer_hash, buffer.last_write_tick, true);
 		if (PerfStatsEnabled()) {
 			LogGpuWrite(vaddr, size);
 		}
@@ -2460,6 +2912,7 @@ bool BufferCache::WrittenBindHolds(Buffer& buffer, uint64_t vaddr, uint64_t size
 	// As ObtainBuffer for a written binding, after SynchronizeBuffer (which found the pages GPU-owned).
 	DropGpuFills(vaddr, size);
 	buffer.last_write_tick = m_scheduler.CurrentTick();
+	D2hNoteWrite(vaddr, size, "bda-write", m_writer_hash, buffer.last_write_tick, true);
 	if (PerfStatsEnabled()) {
 		LogGpuWrite(vaddr, size);
 	}
@@ -2536,7 +2989,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
-	(void)m_texture_cache.ClearMeta(vaddr);
+	ClearFillMeta(vaddr, size);
 	if (!IsRegionGpuModified(vaddr, size)) {
 		// Invalidate cached buffers and images for the whole range up front, as the write
 		// faults would page by page, so the fill below does not fault on every tracked page.
@@ -3002,6 +3455,9 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid GPU write range\n");
 	}
+	// D2j: pointer stores (indirect write tables) reach the cache only here, page-wise and after the
+	// scan; the writing shader is not known any more.
+	D2hNoteWrite(vaddr, size, "indirect-store", 0, m_scheduler.CurrentTick(), true);
 	const auto end = vaddr + size;
 	auto       it  = m_buffers.upper_bound(vaddr);
 	if (it != m_buffers.begin()) {

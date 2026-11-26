@@ -44,6 +44,9 @@ void     BreadcrumbCaptureArgs(const CommandRecorder& cmd, uint64_t id, vk::Buff
                                uint64_t offset, uint32_t bytes);
 // Reads back finished GPU timing samples without waiting; called after every queue submit.
 void     GpuTimingPoll();
+// D2b, KYTY_PERF_GPU_TIMING=3: called for every presented frame (dt = time since the previous one, t = log
+// seconds). A frame over 100 ms arms the timing for the next 3 s; without that the hooks only test a flag.
+void     GpuTimingArm(float dt_ms, double t_s);
 // Prints breadcrumbs and VK_EXT_device_fault info; call when any Vulkan call reports device loss.
 void     ReportDeviceLost(GraphicContext& graphics);
 

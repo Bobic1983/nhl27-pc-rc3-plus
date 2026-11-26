@@ -41,6 +41,8 @@
 
 namespace Libs::Graphics {
 
+void GpuTimingArm(float dt_ms, double t_s); // D2b, defined in host_gpu/renderer/commandScheduler.cpp
+
 struct Presenter::Frame {
 	VulkanImage   image;
 	vk::ImageView view         = nullptr;
@@ -1141,8 +1143,13 @@ static void TrackPresentInterval() {
 	window_ms.push_back(dt);
 	if (dt > 40.0f) {
 		std::printf("NHL27HITCH t=%.2f dt=%.1fms\n", static_cast<double>(SDL_GetTicks()) / 1000.0, static_cast<double>(dt));
+	}
+	// D2d: NHL27HITCHWHY, where the time of a slow frame went (common/hitchWhy.h, from Faceoff v0.20.1).
+	Common::HitchWhy::Frame(static_cast<double>(SDL_GetTicks()) / 1000.0, static_cast<double>(dt));
+	if (dt > 40.0f) {
 		std::fflush(stdout);
 	}
+	GpuTimingArm(dt, static_cast<double>(SDL_GetTicks()) / 1000.0); // D2b (KYTY_PERF_GPU_TIMING=3)
 	if (now - window_begin < std::chrono::seconds(5)) {
 		return;
 	}

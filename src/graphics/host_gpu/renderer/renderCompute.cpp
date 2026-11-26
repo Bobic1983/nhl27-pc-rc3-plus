@@ -10,6 +10,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/guest_gpu/d2jDiag.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -91,6 +92,140 @@ static bool PrepareIndirectWriteTargets(RenderContext& context, const PreparedBi
 	return prepared;
 }
 
+// M1: port of Faceoff v0.40.0 4fa0efd7 ("metadata clears only for proven whole-surface fills").
+// KYTY_META_CLEAR_STRICT=0 restores the old rule: any written buffer that starts at a registered metadata
+// surface makes the whole dispatch a metadata clear.
+static bool MetaClearStrict() {
+	static const bool strict = [] {
+		const char* value = std::getenv("KYTY_META_CLEAR_STRICT");
+		const bool  on    = value == nullptr || value[0] != '0';
+		std::printf("NHL27METACLEAR: strict=%d\n", on ? 1 : 0);
+		std::fflush(stdout);
+		return on;
+	}();
+	return strict;
+}
+
+// KYTY_META_CLEAR_COVER=0: a metadata clear needs no fill proof and need not cover a whole layer.
+static bool MetaClearCover() {
+	static const bool cover = [] {
+		const char* value = std::getenv("KYTY_META_CLEAR_COVER");
+		return value == nullptr || value[0] != '0';
+	}();
+	return cover;
+}
+
+// NHL27METACLEAR: once per shader, verdict and written size (at most 160 lines), and the count of kept dispatches
+// at each power of 2, so a run log shows that the rule was exercised.
+[[gnu::noinline]] static void NoteMetaClear(TextureCache& cache, const ShaderComputeInputInfo& input, uint32_t verdict,
+                                            uint32_t written, uint32_t meta, uint32_t images_written, uint64_t base,
+                                            uint64_t bytes) {
+	static constexpr const char* names[] = {"consumed", "kept-mixed", "kept-partial", "kept-not-fill",
+	                                        "marked-oversize"};
+	const auto&                  program = *input.stage.program;
+	const auto&                  fill    = input.stage.resources->uniform_fill;
+	static std::atomic<uint64_t> kept {0};
+	const uint64_t               count = verdict == 0 ? 0 : kept.fetch_add(1, std::memory_order_relaxed) + 1;
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> seen;
+	bool                                first = false;
+	{
+		std::scoped_lock lock {mutex};
+		first = seen.size() < 160 &&
+		        seen.insert((program.shader_hash ^ (bytes * 0x9e3779b97f4a7c15ull)) * 8u + verdict).second;
+	}
+	if (first) {
+		uint64_t meta_bytes = 0;
+		uint32_t layers     = 0;
+		bool     alive      = false;
+		(void)cache.GetMetaInfo(base, &meta_bytes, &layers, &alive);
+		std::printf("NHL27METACLEAR: shader=0x%016llx %s written=%u meta=%u images_written=%u buf=0x%llx bytes=0x%llx "
+		            "meta_bytes=0x%llx layers=%u owner=%s fill=%d/%u/%u/0x%x\n",
+		            static_cast<unsigned long long>(program.shader_hash), names[verdict], written, meta, images_written,
+		            static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes),
+		            static_cast<unsigned long long>(meta_bytes), layers, alive ? "alive" : "gone",
+		            static_cast<int>(fill.kind), static_cast<unsigned>(fill.resource), static_cast<unsigned>(fill.words),
+		            static_cast<unsigned>(fill.value));
+		std::fflush(stdout);
+	}
+	if (count != 0 && (count & (count - 1)) == 0) {
+		std::printf("NHL27METACLEAR: kept %llu dispatch(es) that are not metadata clears (last shader 0x%016llx "
+		            "%s); they run on the GPU\n",
+		            static_cast<unsigned long long>(count), static_cast<unsigned long long>(program.shader_hash),
+		            names[verdict]);
+		std::fflush(stdout);
+	}
+}
+
+// Buffer `index` is the next written buffer of a dispatch without address math (no bitwise xor). Returns true if
+// the dispatch is a metadata clear; it then marks every written metadata surface as cleared. A metadata clear is a
+// proven uniform fill of metadata only: every written buffer starts at a registered metadata surface, is the
+// shader's proven fill target and covers at least one whole layer of a surface whose owner image is alive but not
+// more than the surface, and no image is written. The game's frame-graph pool reuses a depth target's HTile memory
+// for other data while the image stays cached, so a base-address match alone also caught real work (Faceoff:
+// NHL 27's light-args writer 4b2ca96a, the binning shader c5195a5e and computed-data writers). The light draw then
+// read garbage args ("lights off", GPU hang, guard bursts). A proven fill larger than the surface marks the surface
+// as cleared, as before, but still runs, so the memory after the surface gets its values.
+[[gnu::noinline]] static bool ConsumeMetaClearAt(const ShaderComputeInputInfo& input, TextureCache& cache,
+                                                 uint32_t index, uint64_t base) {
+	if (!cache.IsMeta(base)) {
+		return false;
+	}
+	if (!MetaClearStrict()) {
+		return cache.ClearMeta(base);
+	}
+	const auto& program        = *input.stage.program;
+	const auto& resources      = *input.stage.resources;
+	const auto& fill           = resources.uniform_fill;
+	uint32_t    images_written = 0;
+	for (const auto& image: program.info.images) images_written += image.written ? 1u : 0u;
+	uint32_t written    = 0;
+	uint32_t meta       = 0;
+	uint32_t first_meta = UINT32_MAX;
+	uint32_t verdict    = 0;
+	bool     oversize   = false;
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		if (!program.info.buffers[i].written) continue;
+		written++;
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+		uint64_t   meta_bytes = 0;
+		uint32_t   layers     = 0;
+		bool       alive      = false;
+		if (!cache.GetMetaInfo(descriptor.Base48(), &meta_bytes, &layers, &alive)) continue;
+		meta++;
+		first_meta = std::min(first_meta, i);
+		if (verdict == 0 && MetaClearCover()) {
+			if (fill.kind != ShaderRecompiler::IR::UniformFillKind::Buffer || fill.resource != i) {
+				verdict = 3;
+			} else if (!cache.MetaCovered(descriptor.Base48(), descriptor.GetSize())) {
+				verdict = 2;
+			} else if (descriptor.GetSize() > meta_bytes) {
+				oversize = true;
+			}
+		}
+	}
+	// The caller asks for each written buffer in order: decide once, at the first metadata buffer.
+	if (index != first_meta) {
+		return false;
+	}
+	if (meta != written || images_written != 0) {
+		verdict = 1;
+	}
+	if (verdict == 0) {
+		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+			if (program.info.buffers[i].written) {
+				(void)cache.ClearMeta(DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48());
+			}
+		}
+		if (oversize) {
+			verdict = 4;
+		}
+	}
+	NoteMetaClear(cache, input, verdict, written, meta, images_written, base,
+	              DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[index]).GetSize());
+	return verdict == 0;
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                                 const CommandBuffer&          buffer) {
 	const auto& program   = *input.stage.program;
@@ -115,7 +250,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 			if (resource.written) {
 				const auto descriptor =
 				    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-				if (cache.ClearMeta(descriptor.Base48())) {
+				if (ConsumeMetaClearAt(input, cache, i, descriptor.Base48())) {
 					return true;
 				}
 			}
@@ -978,8 +1113,12 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchDirect), submit_id,
 	                    thread_group_x, thread_group_y, thread_group_z, mode,
 	                    sh_ctx.GetCs().cs_regs.data_addr);
+	D2jDispatchScope d2j(g_d2j_cpu_args ? D2jKind::IndirectCpuArgs : D2jKind::Direct, sh_ctx.GetCs().cs_regs.data_addr,
+	                     thread_group_x, thread_group_y, thread_group_z, 0);
+	d2j.tick = m_context.GetCommandScheduler().CurrentTick();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
+		d2j.outcome = D2jOutcome::ZeroGroups;
 		static std::atomic<uint32_t> log_count {0};
 		if (log_count.fetch_add(1, std::memory_order_relaxed) < 32) {
 			LOGF("GraphicsRenderDispatchDirect: skipping zero-sized dispatch groups=%ux%ux%u "
@@ -993,6 +1132,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	Common::LockGuard lock(m_context.GetMutex());
 	FrameBreakdown::Timer total_timer(FrameBreakdown::g_counters.dc_total_ns);
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
+		d2j.outcome = D2jOutcome::NullShader;
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
 		     thread_group_x, thread_group_y, thread_group_z, mode);
@@ -1056,6 +1196,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	program_timer.Stop();
 	if (!compute_program) {
 		// NHL debugging: the shader failed to build (KYTY_DBG_SKIP_BAD_SHADERS=1); skip the dispatch.
+		d2j.outcome = D2jOutcome::BadShader;
 		ResetBindings();
 		return;
 	}
@@ -1067,6 +1208,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
+	d2j.hash              = program.shader_hash;
 	if (FillDiagEnabled()) {
 		const char*          why = "fill";
 		ShaderBufferResource diag_descriptor;
@@ -1084,6 +1226,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
+		d2j.outcome = D2jOutcome::FillOrClear;
 		ResetBindings();
 		return;
 	}
@@ -1251,6 +1394,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		                           ShaderRecompiler::IR::ImageResourceClass::Storage;
 	                }) ||
 	    has_storage_writes;
+	d2j.writes = has_storage_writes;
 	BufferCache::PerfCount(BufferCache::PerfEvent::Dispatch);
 	NoteShaderWork();
 	if (has_storage_writes && !BufferCache::GuestSyncOnly()) {
@@ -1349,9 +1493,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 			            input_info.host_subgroup_size, input_info.lds_size_dwords);
 			std::fflush(stdout);
 		}
+		d2j.outcome = D2jOutcome::DbgSkip;
 		ResetBindings();
 		return;
 	}
+	d2j.outcome = D2jOutcome::Executed;
 	if (DepthAliasLog::Enabled() && DepthAliasLog::Filtered()) {
 		// DIAGNOSTIC (KYTY_DBG_DEPTH_ALIAS_ADDR): compute image bindings overlapping the window.
 		const auto seq = DepthAliasLog::NextSeq();
@@ -1568,17 +1714,24 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	buffer.SetDebugInfo(static_cast<uint32_t>(CommandBufferDebugOp::DispatchIndirect), submit_id,
 	                    static_cast<uint32_t>(args_addr), static_cast<uint32_t>(args_addr >> 32u),
 	                    0, mode, buffer.GetShaders().GetCs().cs_regs.data_addr);
+	D2jDispatchScope d2j(D2jKind::Indirect, buffer.GetShaders().GetCs().cs_regs.data_addr, 0, 0, 0, args_addr);
+	d2j.tick = m_context.GetCommandScheduler().CurrentTick();
 	Common::LockGuard lock(m_context.GetMutex());
 	FrameBreakdown::Timer total_timer(FrameBreakdown::g_counters.dc_total_ns);
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
 	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+		d2j.outcome = D2jOutcome::IndirectCpuZero;
+		d2j.g[0] = args.x;
+		d2j.g[1] = args.y;
+		d2j.g[2] = args.z;
 		return;
 	}
 
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
+		d2j.outcome = D2jOutcome::NullShader;
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
@@ -1599,9 +1752,11 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	program_timer.Stop();
 	if (!compute_program) {
 		// NHL debugging: the shader failed to build (KYTY_DBG_SKIP_BAD_SHADERS=1); skip the dispatch.
+		d2j.outcome = D2jOutcome::BadShader;
 		ResetBindings();
 		return;
 	}
+	d2j.outcome = D2jOutcome::Executed;
 	if (FillDiagEnabled()) {
 		// Indirect dispatches are never taken as fills: their group counts are GPU data.
 		FillDiag(input_info, "indirect", 0, 0, 0, mode,
@@ -1621,6 +1776,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	pipeline_timer.Stop();
 	PreparedBindings* descriptor_stage = &bindings;
 	const auto& program = *input_info.stage.program;
+	d2j.hash            = program.shader_hash;
 	bool indirect_writes = false;
 	{
 		FrameBreakdown::Timer buffers_timer(FrameBreakdown::g_counters.dc_buffers_ns);
@@ -1658,6 +1814,16 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 			m_dispatch_guard = std::make_shared<DispatchArgsGuard>(m_context.GetGraphics(),
 			                                                       m_context.GetCommandScheduler());
 		}
+		extern uint64_t g_dispatch_guard_shader_hash; // D1 diagnostics, defined in nativeIndirect.cpp
+		g_dispatch_guard_shader_hash = program.shader_hash;
+		// D2h diagnostics (bufferCache.cpp): remember this argument record and its cache buffer.
+		extern void D2hWatchArgs(uint64_t args, uint64_t consumer, uint64_t tick, uint64_t buf_base,
+		                         uint64_t buf_size, bool gpu_modified);
+		extern uint64_t g_d2h_current_tick; // defined in nativeIndirect.cpp
+		g_d2h_current_tick = m_context.GetCommandScheduler().CurrentTick();
+		D2hWatchArgs(args_addr, program.shader_hash, g_d2h_current_tick,
+		             args_buffer->CpuAddress(), args_buffer->Size(),
+		             m_context.GetBufferCache().IsRegionGpuModified(args_addr, sizeof(vk::DispatchIndirectCommand)));
 		std::tie(indirect_buffer, indirect_offset) =
 		    m_dispatch_guard->Record(buffer, *args_buffer, args_offset, args_addr);
 	}
@@ -1675,6 +1841,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 		    return image.written && image.resource_class ==
 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
 	    });
+	d2j.writes = has_storage_writes;
 	FrameBreakdown::Timer barrier_timer(FrameBreakdown::g_counters.dc_barrier_ns);
 	BufferCache::PerfCount(BufferCache::PerfEvent::Dispatch);
 	NoteShaderWork();

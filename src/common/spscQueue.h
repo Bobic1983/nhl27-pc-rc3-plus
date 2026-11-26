@@ -221,6 +221,28 @@ public:
 		return Take(head);
 	}
 
+	// M1b (25.11.2026): like Pop(), but a WakeConsumer() from any thread ends a wait on an empty
+	// ring: it then returns nothing with *woken = true. A request made while the consumer was busy
+	// ends its next wait at once (the consumer then finds nothing to do and waits again).
+	[[nodiscard]] std::optional<T> PopOrWake(bool* woken) {
+		*woken          = false;
+		const auto head = m_head.load(std::memory_order_relaxed);
+		if (m_consumer_tail == head) {
+			m_consumer_tail = m_tail.load(std::memory_order_acquire);
+			if (m_consumer_tail == head && !WaitForElement(head, woken)) {
+				return std::nullopt;
+			}
+		}
+		return Take(head);
+	}
+
+	// Any thread: ends the consumer's current or next PopOrWake() wait (M1b).
+	void WakeConsumer() {
+		m_wake_request.store(true, std::memory_order_seq_cst);
+		m_consumer_signal.fetch_add(1, std::memory_order_seq_cst);
+		m_consumer_signal.notify_all();
+	}
+
 	// Any thread: wakes the consumer, whose Pop() returns nothing once the ring is empty.
 	void Stop() {
 		m_stopped.store(true, std::memory_order_seq_cst);
@@ -292,8 +314,9 @@ private:
 		m_producer_sleeping.store(false, std::memory_order_relaxed);
 	}
 
-	// False when stopped with nothing left to pop.
-	bool WaitForElement(uint64_t head) {
+	// False when stopped with nothing left to pop, or (woken != nullptr) when a WakeConsumer()
+	// request ended the wait (*woken = true).
+	bool WaitForElement(uint64_t head, bool* woken = nullptr) {
 		// The producer may be asleep on a full ring the consumer drained without a check.
 		WakeProducer();
 		SpinWait spin;
@@ -304,6 +327,11 @@ private:
 			}
 			if (m_stopped.load(std::memory_order_relaxed)) {
 				break;
+			}
+			if (woken != nullptr && m_wake_request.load(std::memory_order_relaxed) &&
+			    m_wake_request.exchange(false, std::memory_order_acq_rel)) {
+				*woken = true;
+				return false;
 			}
 		}
 		bool available = false;
@@ -316,6 +344,10 @@ private:
 				break;
 			}
 			if (m_stopped.load(std::memory_order_seq_cst)) {
+				break;
+			}
+			if (woken != nullptr && m_wake_request.exchange(false, std::memory_order_seq_cst)) {
+				*woken = true;
 				break;
 			}
 			m_consumer_signal.wait(signal, std::memory_order_seq_cst);
@@ -335,6 +367,7 @@ private:
 	std::atomic_bool     m_consumer_sleeping {false};
 	std::atomic_uint32_t m_consumer_signal {0};
 	std::atomic_bool     m_stopped {false};
+	std::atomic_bool     m_wake_request {false}; // M1b: WakeConsumer()
 
 	// Producer side.
 	alignas(64) std::atomic_uint64_t m_tail {0};

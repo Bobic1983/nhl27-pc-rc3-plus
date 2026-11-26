@@ -268,7 +268,7 @@ void DumpDeviceFault(vk::Device device) {
 // seconds the top keys by total GPU time are printed. The begin/end timestamps are
 // top-of-pipe/bottom-of-pipe, so back-to-back commands that overlap on the GPU are each charged for
 // the overlap; the sum can exceed the real GPU-busy time.
-constexpr uint32_t GPU_TIMING_PAIRS      = 16384;
+constexpr uint32_t GPU_TIMING_PAIRS      = 65536; // D2c: segments need about 2 pairs per draw
 constexpr uint32_t GPU_TIMING_READ_CHUNK = 256;
 constexpr double   GPU_TIMING_WINDOW_SEC = 5.0;
 constexpr size_t   GPU_TIMING_TOP        = 20;
@@ -308,6 +308,37 @@ struct GpuTimingState {
 };
 
 GpuTimingState g_timing;
+
+// D2d: the label of the emulator segment opened after each game command, and the labels of the
+// single emulator operations ("op-...", commandRecorder.h) that split it while armed.
+constexpr const char kEmuOpen[] = "emu";
+bool IsOpKind(const char* kind) {
+	return kind != nullptr && std::strncmp(kind, "op-", 3) == 0;
+}
+
+// D2c: KYTY_PERF_GPU_TIMING=4 splits each command buffer into back-to-back GPU segments while a hang
+// armed it: the game's draws and dispatches, the emulator work recorded before each of them
+// (uploads, detiling, copies, clears, barriers) and after the last one (downloads, readbacks), plus
+// the whole command buffer. All timestamps are bottom-of-pipe, so segments add up to GPU busy time.
+bool GpuTimingSegments() {
+	static const bool segments = [] {
+		const char* value = std::getenv("KYTY_PERF_GPU_TIMING");
+		return value != nullptr && value[0] == '4';
+	}();
+	return segments;
+}
+
+// D2b: KYTY_PERF_GPU_TIMING=3 times commands only while a slow presented frame armed it (GpuTimingArm).
+// Mode 4 (D2c) is armed the same way, but only by a hang (3 frames over 100 ms within 2 s).
+bool GpuTimingTriggered() {
+	static const bool triggered = [] {
+		const char* value = std::getenv("KYTY_PERF_GPU_TIMING");
+		return value != nullptr && (value[0] == '3' || value[0] == '4');
+	}();
+	return triggered;
+}
+std::atomic<bool> g_timing_armed {false};
+std::atomic<double> g_timing_last_t {0.0}; // log seconds of the last presented frame (GpuTimingArm)
 
 bool GpuTimingInit(GraphicContext& graphics) {
 	if (g_timing.initialized) {
@@ -355,15 +386,20 @@ bool GpuTimingInit(GraphicContext& graphics) {
 void GpuTimingReport() {
 	const auto   now    = std::chrono::steady_clock::now();
 	const double window = std::chrono::duration<double>(now - g_timing.window_start).count();
+	if (GpuTimingTriggered() && g_timing.samples == 0 && g_timing.dropped == 0) {
+		g_timing.window_start = now; // D2b: nothing measured in this window (not armed), print nothing
+		return;
+	}
 	std::vector<std::pair<const GpuTimingKey*, const GpuTimingAccum*>> sorted;
 	for (const auto& [key, acc]: g_timing.accum) {
 		sorted.emplace_back(&key, &acc);
 	}
 	std::sort(sorted.begin(), sorted.end(),
 	          [](const auto& l, const auto& r) { return l.second->total_ms > r.second->total_ms; });
-	std::printf("NHL27GPU: ---- window=%.2f s measured=%.1f ms (%.1f ms/s) samples=%llu "
+	std::printf("NHL27GPU: ---- t=%.1f window=%.2f s measured=%.1f ms (%.1f ms/s) samples=%llu "
 	            "dropped=%llu keys=%zu\n",
-	            window, g_timing.total_ms, window > 0.0 ? g_timing.total_ms / window : 0.0,
+	            g_timing_last_t.load(std::memory_order_relaxed), window, g_timing.total_ms,
+	            window > 0.0 ? g_timing.total_ms / window : 0.0,
 	            static_cast<unsigned long long>(g_timing.samples),
 	            static_cast<unsigned long long>(g_timing.dropped), sorted.size());
 	{
@@ -425,7 +461,12 @@ void GpuTimingPollLocked() {
 				break;
 			}
 			const auto&    slot = g_timing.slots[first + done];
-			const uint64_t diff = (r[2] - r[0]) & g_timing.valid_mask;
+			uint64_t       diff = (r[2] - r[0]) & g_timing.valid_mask;
+			// D2e: an end stamp a few ticks before its begin (D2d: 733 of 754 op lines) counts as 0, not
+			// as a wrap of about 2^64 ns.
+			if (diff > (g_timing.valid_mask >> 1u)) {
+				diff = 0;
+			}
 			const double   ms   = static_cast<double>(diff) * g_timing.period_ns * 1e-6;
 			auto&          acc  = g_timing.accum[GpuTimingKey {
                 slot.kind != nullptr ? slot.kind : "?", slot.hash_a, slot.hash_b}];
@@ -434,6 +475,16 @@ void GpuTimingPollLocked() {
 			acc.info = slot.info;
 			g_timing.total_ms += ms;
 			g_timing.samples++;
+			// D2d: every single emulator operation or emulator gap of 5 ms and more, at most 3000 lines.
+			static uint32_t op_lines = 0;
+			if (ms >= 5.0 && op_lines < 3000 && slot.kind != nullptr &&
+			    (IsOpKind(slot.kind) || std::strncmp(slot.kind, "emu", 3) == 0)) {
+				op_lines++;
+				std::printf("NHL27GPUOP: t=%.1f %.2f ms %s a=0x%llx b=0x%llx next=0x%llx\n",
+				            g_timing_last_t.load(std::memory_order_relaxed), ms, slot.kind,
+				            static_cast<unsigned long long>(slot.hash_a), static_cast<unsigned long long>(slot.hash_b),
+				            static_cast<unsigned long long>(slot.info));
+			}
 		}
 		g_timing.tail += done;
 		if (done < count) {
@@ -452,6 +503,9 @@ uint32_t GpuTimingBegin(GraphicContext& graphics, const CommandRecorder& cmd, co
                         uint64_t hash_a, uint64_t hash_b, uint64_t info) {
 	if (g_timing.initialized && !g_timing.available) {
 		return 0;
+	}
+	if (GpuTimingTriggered() && !g_timing_armed.load(std::memory_order_relaxed)) {
+		return 0; // D2b: not armed
 	}
 	std::lock_guard lock(g_timing.mutex);
 	if (!GpuTimingInit(graphics)) {
@@ -475,7 +529,7 @@ uint32_t GpuTimingBegin(GraphicContext& graphics, const CommandRecorder& cmd, co
 	// do not overlap and add up to GPU busy time (incremental cost per operation).
 	static const bool incremental = [] {
 		const char* value = std::getenv("KYTY_PERF_GPU_TIMING");
-		return value != nullptr && value[0] == '2';
+		return value != nullptr && (value[0] == '2' || value[0] == '4');
 	}();
 	cmd.writeTimestamp(incremental ? vk::PipelineStageFlagBits::eBottomOfPipe
 	                               : vk::PipelineStageFlagBits::eTopOfPipe,
@@ -491,6 +545,94 @@ void GpuTimingEnd(const CommandRecorder& cmd, uint32_t slot_plus_one) {
 	                   (slot_plus_one - 1u) * 2u + 1u);
 }
 
+// D2e: recording targets inside a render pass (EmuNoteRendering). A full table stops the serializing
+// barriers for good rather than risk one inside a pass.
+std::array<std::atomic<const void*>, 32> g_rendering_keys {};
+std::atomic<bool>                        g_rendering_overflow {false};
+bool EmuIsRendering(const void* key) {
+	for (const auto& entry: g_rendering_keys) {
+		if (entry.load(std::memory_order_relaxed) == key) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// D2e: while armed in mode 4, each segment boundary outside a render pass waits for all earlier GPU
+// work (execution barrier), so every segment holds exactly its own work. D2d showed that without it
+// bottom-of-pipe stamps are written early on this driver: a segment that ends at a barrier took the
+// time of the work still running before it. KYTY_PERF_GPU_SERIAL=0 turns it off.
+bool GpuTimingSerial() {
+	static const bool serial = [] {
+		const char* value = std::getenv("KYTY_PERF_GPU_SERIAL");
+		return value == nullptr || value[0] != '0';
+	}();
+	return serial;
+}
+void GpuSegmentSerialize(const CommandRecorder& cmd) {
+	if (!GpuTimingSerial() || g_rendering_overflow.load(std::memory_order_relaxed) || EmuIsRendering(cmd.Key())) {
+		return;
+	}
+	t_emu_op_quiet = true;
+	cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr,
+	                    0, nullptr, 0, nullptr);
+	t_emu_op_quiet = false;
+}
+
+// D2c segments: the open segment of each recording target (CommandRecorder::Key(); Key + 1 holds
+// the whole-command-buffer pair). Guarded by g_timing.mutex.
+std::map<uintptr_t, uint32_t> g_segments;
+std::atomic<uint32_t>         g_segments_open {0};
+GraphicContext*               g_seg_graphics = nullptr; // D2d
+
+// Closes the open segment of `cmd` (relabelled `close_kind` with the closer's hashes when given,
+// which names emulator work by the command it preceded) and opens `open_kind` (nullptr = none).
+void GpuSegmentMark(GraphicContext& graphics, const CommandRecorder& cmd, uintptr_t key_offset,
+                    const char* close_kind, const char* open_kind, uint64_t hash_a, uint64_t hash_b,
+                    uint64_t info) {
+	if (!GpuTimingSegments()) {
+		return;
+	}
+	const bool armed = g_timing_armed.load(std::memory_order_relaxed);
+	if (!armed && g_segments_open.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	const uintptr_t key  = reinterpret_cast<uintptr_t>(cmd.Key()) + key_offset;
+	uint32_t        prev = 0;
+	{
+		std::lock_guard lock(g_timing.mutex);
+		if (auto it = g_segments.find(key); it != g_segments.end()) {
+			prev = it->second;
+			g_segments.erase(it);
+			g_segments_open.fetch_sub(1, std::memory_order_relaxed);
+			if (close_kind != nullptr) {
+				auto& slot = g_timing.slots[prev - 1u];
+				if (IsOpKind(slot.kind)) {
+					// D2d: an emulator operation keeps its own label; info names the command after it.
+					slot.info = hash_a;
+				} else {
+					slot.kind   = close_kind;
+					slot.hash_a = hash_a;
+					slot.hash_b = hash_b;
+				}
+			}
+		}
+	}
+	if (armed && key_offset == 0 && (prev != 0 || open_kind != nullptr)) {
+		GpuSegmentSerialize(cmd); // D2e
+	}
+	GpuTimingEnd(cmd, prev);
+	if (open_kind == nullptr || !armed) {
+		return;
+	}
+	const uint32_t next = GpuTimingBegin(graphics, cmd, open_kind, hash_a, hash_b, info);
+	if (next != 0) {
+		std::lock_guard lock(g_timing.mutex);
+		g_segments[key] = next;
+		g_segments_open.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
 // KYTY_IDLE_TRACE per-command timestamps (defined with the rest of the GPU trace code below).
 uint32_t GpuTraceCmdBegin(GraphicContext& graphics, const CommandRecorder& cmd, const char* kind,
                           uint64_t hash_a, uint64_t hash_b, uint64_t info, uint64_t aux);
@@ -498,8 +640,54 @@ void     GpuTraceCmdEnd(const CommandRecorder& cmd, uint32_t slot_plus_one);
 
 } // namespace
 
+std::atomic<bool> g_emu_op_armed {false};
+
+void EmuNoteRendering(const void* key, bool inside) {
+	if (!GpuTimingSegments()) {
+		return;
+	}
+	if (inside) {
+		for (auto& entry: g_rendering_keys) {
+			const void* expected = nullptr;
+			if (entry.compare_exchange_strong(expected, key, std::memory_order_relaxed)) {
+				return;
+			}
+		}
+		g_rendering_overflow.store(true, std::memory_order_relaxed);
+		return;
+	}
+	for (auto& entry: g_rendering_keys) {
+		const void* expected = key;
+		if (entry.compare_exchange_strong(expected, nullptr, std::memory_order_relaxed)) {
+			return;
+		}
+	}
+}
+
+// D2d: closes the open emulator segment of `cmd` and opens one for this operation. Only between
+// game commands (open segment "emu" or "op-..."), never inside a game command's own segment.
+void EmuOpMarkSlow(const CommandRecorder& cmd, const char* op, uint64_t a, uint64_t b) {
+	if (!GpuTimingSegments() || !g_timing_armed.load(std::memory_order_relaxed) || g_seg_graphics == nullptr) {
+		return;
+	}
+	const uintptr_t key = reinterpret_cast<uintptr_t>(cmd.Key());
+	{
+		std::lock_guard lock(g_timing.mutex);
+		const auto      it = g_segments.find(key);
+		if (it == g_segments.end()) {
+			return;
+		}
+		const char* open = g_timing.slots[it->second - 1u].kind;
+		if (open == nullptr || (std::strcmp(open, kEmuOpen) != 0 && !IsOpKind(open))) {
+			return;
+		}
+	}
+	GpuSegmentMark(*g_seg_graphics, cmd, 0, nullptr, op, a, b, 0);
+}
+
 uint64_t BreadcrumbBegin(GraphicContext& graphics, const CommandRecorder& cmd, const char* kind,
                          uint64_t hash_a, uint64_t hash_b, uint64_t info, uint64_t aux) {
+	g_seg_graphics = &graphics;
 	// Bits 0-31: breadcrumb id (0 = none). Bits 32-46: KYTY_PERF_GPU_TIMING slot + 1 (0 = none).
 	// Bits 47-63: KYTY_IDLE_TRACE per-command slot + 1 (0 = none).
 	NoteCpuCrumb(kind, hash_a, hash_b, info);
@@ -514,7 +702,15 @@ uint64_t BreadcrumbBegin(GraphicContext& graphics, const CommandRecorder& cmd, c
 			                         id);
 		}
 	}
-	const uint32_t timing = GpuTimingBegin(graphics, cmd, kind, hash_a, hash_b, info);
+	uint32_t timing = 0;
+	if (GpuTimingSegments()) {
+		// D2c: the emulator work since the last mark is charged to "emu-before-<kind>" of this command.
+		const bool dispatch = std::strncmp(kind, "dispatch", 8) == 0;
+		GpuSegmentMark(graphics, cmd, 0, dispatch ? "emu-before-dispatch" : "emu-before-draw", kind, hash_a,
+		               hash_b, info);
+	} else {
+		timing = GpuTimingBegin(graphics, cmd, kind, hash_a, hash_b, info);
+	}
 	const uint32_t trace = GpuTraceCmdBegin(graphics, cmd, kind, hash_a, hash_b, info, aux);
 	return (static_cast<uint64_t>(trace) << 47u) | (static_cast<uint64_t>(timing & 0x7fffu) << 32u) | id;
 }
@@ -540,9 +736,10 @@ void BreadcrumbCaptureArgs(const CommandRecorder& cmd, uint64_t id, vk::Buffer s
 }
 
 void BreadcrumbEnd(GraphicContext& graphics, const CommandRecorder& cmd, uint64_t id) {
-	(void)graphics;
 	GpuTraceCmdEnd(cmd, static_cast<uint32_t>(id >> 47u));
 	GpuTimingEnd(cmd, static_cast<uint32_t>((id >> 32u) & 0x7fffu));
+	// D2c: close the command's segment, open emulator work (relabelled by whatever closes it).
+	GpuSegmentMark(graphics, cmd, 0, nullptr, "emu", 0, 0, 0);
 	const auto crumb = static_cast<uint32_t>(id);
 	if (crumb == 0 || !g_breadcrumbs.available) {
 		return;
@@ -557,6 +754,86 @@ void GpuTimingPoll() {
 	}
 	std::lock_guard lock(g_timing.mutex);
 	GpuTimingPollLocked();
+}
+
+void GpuTimingArm(float dt_ms, double t_s) {
+	if (!GpuTimingTriggered()) {
+		return;
+	}
+	g_timing_last_t.store(t_s, std::memory_order_relaxed);
+	if (GpuTimingSegments()) {
+		// D2c: armed by a hang only (3 frames over 100 ms within 2 s), at most 40 times; stays armed
+		// while slow frames continue and 3 s after the last one. Present thread only.
+		static double   recent[3]    = {-10.0, -10.0, -10.0};
+		static uint32_t next         = 0;
+		static double   armed_until  = -1.0;
+		static double   armed_since  = 0.0;
+		static uint32_t slow_frames  = 0;
+		static uint32_t armings      = 0;
+		static double   rearm_after  = -1.0;
+		const bool      armed        = g_timing_armed.load(std::memory_order_relaxed);
+		// D2e: the serializing barriers slow the armed frames themselves, which would keep it armed.
+		// At most 12 s per arming, then 30 s without.
+		if (armed && t_s - armed_since >= 12.0) {
+			g_emu_op_armed.store(false, std::memory_order_relaxed);
+			g_timing_armed.store(false, std::memory_order_relaxed);
+			rearm_after = t_s + 30.0;
+			std::printf("NHL27GPUARM: off t=%.2f after %.1f s (limit), %u frame(s) over 100 ms\n", t_s, t_s - armed_since,
+			            slow_frames);
+			std::fflush(stdout);
+			return;
+		}
+		if (dt_ms > 100.0f) {
+			recent[next++ % 3] = t_s;
+			slow_frames++;
+			const double oldest = std::min({recent[0], recent[1], recent[2]});
+			if (!armed && t_s - oldest <= 2.0 && armings < 40 && t_s >= rearm_after) {
+				armings++;
+				armed_since = t_s;
+				slow_frames = 3;
+				std::printf("NHL27GPUARM: on t=%.2f dt=%.1fms mode=4 n=%u serial=%d\n", t_s, static_cast<double>(dt_ms),
+				            armings, GpuTimingSerial() && !g_rendering_overflow.load(std::memory_order_relaxed) ? 1 : 0);
+				std::fflush(stdout);
+				g_timing_armed.store(true, std::memory_order_relaxed);
+				// D2d: split the emulator work into single operations (KYTY_PERF_GPU_OPS=0 turns it off).
+				static const bool ops = [] {
+					const char* value = std::getenv("KYTY_PERF_GPU_OPS");
+					return value == nullptr || value[0] != '0';
+				}();
+				g_emu_op_armed.store(ops, std::memory_order_relaxed);
+			}
+			if (armed || g_timing_armed.load(std::memory_order_relaxed)) {
+				armed_until = t_s + 3.0;
+			}
+		} else if (armed && t_s >= armed_until) {
+			g_emu_op_armed.store(false, std::memory_order_relaxed);
+			g_timing_armed.store(false, std::memory_order_relaxed);
+			std::printf("NHL27GPUARM: off t=%.2f after %.1f s, %u frame(s) over 100 ms\n", t_s,
+			            t_s - armed_since, slow_frames);
+			std::fflush(stdout);
+		}
+		return;
+	}
+	// Present thread only: these statics are not shared with other threads.
+	static double armed_until = -1.0;
+	static double armed_since = 0.0;
+	static uint32_t slow_frames = 0;
+	if (dt_ms > 100.0f) {
+		if (!g_timing_armed.load(std::memory_order_relaxed)) {
+			armed_since = t_s;
+			slow_frames = 0;
+			std::printf("NHL27GPUARM: on t=%.2f dt=%.1fms\n", t_s, static_cast<double>(dt_ms));
+			std::fflush(stdout);
+			g_timing_armed.store(true, std::memory_order_relaxed);
+		}
+		slow_frames++;
+		armed_until = t_s + 3.0;
+	} else if (g_timing_armed.load(std::memory_order_relaxed) && t_s >= armed_until) {
+		g_timing_armed.store(false, std::memory_order_relaxed);
+		std::printf("NHL27GPUARM: off t=%.2f after %.1f s, %u frame(s) over 100 ms\n", t_s, t_s - armed_since,
+		            slow_frames);
+		std::fflush(stdout);
+	}
 }
 
 // KYTY_IDLE_TRACE GPU timeline. While the event trace is capturing, every native command buffer gets a
@@ -1405,6 +1682,7 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	Common::HitchWhy::SetRole(Common::HitchWhy::Role::Prio); // D2d
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -1445,6 +1723,7 @@ void CommandScheduler::DrainPriorityOperations() {
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Kind::Wait); // D2d
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(lock, [this, tick] {
 		const bool active_before_or_at = m_priority_active && m_priority_active_tick <= tick;
@@ -1462,6 +1741,7 @@ void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
 }
 
 void CommandScheduler::WaitSubmitted(uint64_t tick) {
+	const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Kind::Wait); // D2d
 	while (m_submitted_tick.load(std::memory_order_acquire) < tick) {
 		std::this_thread::yield();
 	}
@@ -1503,6 +1783,9 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	}
 	m_dynamic_state.Invalidate();
 	m_trace_slot = GpuTraceBegin(m_graphics, m_command.Handle());
+	// D2c (KYTY_PERF_GPU_TIMING=4, armed): the whole command buffer, and its first emulator segment.
+	GpuSegmentMark(m_graphics, m_command.Handle(), 1, nullptr, "cmdbuf", 0, 0, 0);
+	GpuSegmentMark(m_graphics, m_command.Handle(), 0, nullptr, "emu", 0, 0, 0);
 	return m_command;
 }
 
@@ -1521,6 +1804,12 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (m_trace_slot != 0) {
 		m_command.EndRendering(); // Idempotent; keeps the end timestamp after the last pass.
 		GpuTraceEnd(m_command.Handle(), m_trace_slot);
+	}
+	if (GpuTimingSegments() && g_segments_open.load(std::memory_order_relaxed) != 0) {
+		// D2c: emulator work after the last draw/dispatch (downloads, readbacks), then the buffer.
+		m_command.EndRendering();
+		GpuSegmentMark(m_graphics, m_command.Handle(), 0, "emu-tail", nullptr, 0, 0, 0);
+		GpuSegmentMark(m_graphics, m_command.Handle(), 1, nullptr, nullptr, 0, 0, 0);
 	}
 	if (Common::Experiments::DirectGpuReadsMemory()) {
 		// Experiment DirectGpuReads: this submission's writes become visible to the CPU once its

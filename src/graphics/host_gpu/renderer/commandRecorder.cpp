@@ -75,6 +75,10 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
                                       const vk::MemoryBarrier* memory, uint32_t buffer_count,
                                       const vk::BufferMemoryBarrier* buffers,
                                       uint32_t image_count, const vk::ImageMemoryBarrier* images) const {
+	EmuOpMark(*this, "op-barrier",
+	          static_cast<uint64_t>(image_count) | (static_cast<uint64_t>(buffer_count) << 16u) |
+	              (static_cast<uint64_t>(memory_count) << 32u),
+	          image_count != 0 ? EmuOpHandle(images[0].image) : 0);
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory,
 		                         buffer_count, buffers, image_count, images);
@@ -96,6 +100,11 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 }
 
 void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) const {
+	EmuOpMark(*this, "op-barrier2",
+	          static_cast<uint64_t>(dependency.imageMemoryBarrierCount) |
+	              (static_cast<uint64_t>(dependency.bufferMemoryBarrierCount) << 16u) |
+	              (static_cast<uint64_t>(dependency.memoryBarrierCount) << 32u),
+	          dependency.imageMemoryBarrierCount != 0 ? EmuOpHandle(dependency.pImageMemoryBarriers[0].image) : 0);
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier2(dependency);
 		return;
@@ -183,6 +192,7 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
 
 void CommandRecorder::updateBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
                                    const void* data) const {
+	EmuOpMark(*this, "op-update-buffer", size, EmuOpHandle(buffer));
 	if (m_stream == nullptr) {
 		m_direct.updateBuffer(buffer, offset, size, data);
 		return;
@@ -207,6 +217,24 @@ void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFl
 }
 
 void CommandRecorder::beginRendering(const vk::RenderingInfo& rendering) const {
+	if (g_emu_op_armed.load(std::memory_order_relaxed)) {
+		// a = render area and layers, color attachment count in the top bits; b = first view.
+		uint32_t clears = 0;
+		for (uint32_t i = 0; i < rendering.colorAttachmentCount; i++) {
+			clears += rendering.pColorAttachments[i].loadOp == vk::AttachmentLoadOp::eClear ? 1u : 0u;
+		}
+		if (rendering.pDepthAttachment != nullptr && rendering.pDepthAttachment->loadOp == vk::AttachmentLoadOp::eClear) {
+			clears += 0x100u;
+		}
+		const uint64_t view = rendering.colorAttachmentCount != 0 ? EmuOpHandle(rendering.pColorAttachments[0].imageView)
+		                      : rendering.pDepthAttachment != nullptr ? EmuOpHandle(rendering.pDepthAttachment->imageView)
+		                                                              : 0;
+		EmuOpMark(*this, clears != 0 ? "op-render-clear" : "op-render",
+		          EmuOpExtent(rendering.renderArea.extent.width, rendering.renderArea.extent.height, rendering.layerCount,
+		                      rendering.colorAttachmentCount),
+		          view);
+	}
+	EmuNoteRendering(Key(), true); // D2e: after the mark, whose barrier still lies outside the pass
 	if (m_stream == nullptr) {
 		m_direct.beginRendering(rendering);
 		return;
@@ -246,6 +274,13 @@ void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
 
 void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
                                  const vk::BufferCopy* regions) const {
+	if (g_emu_op_armed.load(std::memory_order_relaxed)) {
+		uint64_t bytes = 0;
+		for (uint32_t i = 0; i < count; i++) {
+			bytes += regions[i].size;
+		}
+		EmuOpMark(*this, "op-copy-buffer", bytes, EmuOpHandle(destination));
+	}
 	if (m_stream == nullptr) {
 		m_direct.copyBuffer(source, destination, count, regions);
 		return;
@@ -259,6 +294,9 @@ void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint
 void CommandRecorder::copyImage(vk::Image source, vk::ImageLayout source_layout,
                                 vk::Image destination, vk::ImageLayout destination_layout,
                                 uint32_t count, const vk::ImageCopy* regions) const {
+	EmuOpMark(*this, "op-copy-image",
+	          count != 0 ? EmuOpExtent(regions[0].extent.width, regions[0].extent.height, regions[0].extent.depth, count) : 0,
+	          EmuOpHandle(destination));
 	if (m_stream == nullptr) {
 		m_direct.copyImage(source, source_layout, destination, destination_layout, count,
 		                   regions);
@@ -274,6 +312,9 @@ void CommandRecorder::copyImage(vk::Image source, vk::ImageLayout source_layout,
 void CommandRecorder::resolveImage(vk::Image source, vk::ImageLayout source_layout,
                                    vk::Image destination, vk::ImageLayout destination_layout,
                                    uint32_t count, const vk::ImageResolve* regions) const {
+	EmuOpMark(*this, "op-resolve-image",
+	          count != 0 ? EmuOpExtent(regions[0].extent.width, regions[0].extent.height, regions[0].extent.depth, count) : 0,
+	          EmuOpHandle(destination));
 	if (m_stream == nullptr) {
 		m_direct.resolveImage(source, source_layout, destination, destination_layout, count,
 		                      regions);
@@ -290,6 +331,11 @@ void CommandRecorder::blitImage(vk::Image source, vk::ImageLayout source_layout,
                                 vk::Image destination, vk::ImageLayout destination_layout,
                                 uint32_t count, const vk::ImageBlit* regions,
                                 vk::Filter filter) const {
+	EmuOpMark(*this, "op-blit-image",
+	          count != 0 ? EmuOpExtent(static_cast<uint32_t>(regions[0].dstOffsets[1].x - regions[0].dstOffsets[0].x),
+	                                   static_cast<uint32_t>(regions[0].dstOffsets[1].y - regions[0].dstOffsets[0].y), 1, count)
+	                     : 0,
+	          EmuOpHandle(destination));
 	if (m_stream == nullptr) {
 		m_direct.blitImage(source, source_layout, destination, destination_layout, count, regions,
 		                   filter);
@@ -305,6 +351,11 @@ void CommandRecorder::blitImage(vk::Image source, vk::ImageLayout source_layout,
 void CommandRecorder::copyImageToBuffer(vk::Image source, vk::ImageLayout source_layout,
                                         vk::Buffer destination, uint32_t count,
                                         const vk::BufferImageCopy* regions) const {
+	EmuOpMark(*this, "op-image-to-buffer",
+	          count != 0 ? EmuOpExtent(regions[0].imageExtent.width, regions[0].imageExtent.height, regions[0].imageExtent.depth,
+	                                   count)
+	                     : 0,
+	          EmuOpHandle(source));
 	if (m_stream == nullptr) {
 		m_direct.copyImageToBuffer(source, source_layout, destination, count, regions);
 		return;
@@ -319,6 +370,11 @@ void CommandRecorder::copyImageToBuffer(vk::Image source, vk::ImageLayout source
 void CommandRecorder::copyBufferToImage(vk::Buffer source, vk::Image destination,
                                         vk::ImageLayout destination_layout, uint32_t count,
                                         const vk::BufferImageCopy* regions) const {
+	EmuOpMark(*this, "op-buffer-to-image",
+	          count != 0 ? EmuOpExtent(regions[0].imageExtent.width, regions[0].imageExtent.height, regions[0].imageExtent.depth,
+	                                   count)
+	                     : 0,
+	          EmuOpHandle(destination));
 	if (m_stream == nullptr) {
 		m_direct.copyBufferToImage(source, destination, destination_layout, count, regions);
 		return;
@@ -333,6 +389,7 @@ void CommandRecorder::copyBufferToImage(vk::Buffer source, vk::Image destination
 void CommandRecorder::clearColorImage(vk::Image image, vk::ImageLayout layout,
                                       const vk::ClearColorValue* color, uint32_t range_count,
                                       const vk::ImageSubresourceRange* ranges) const {
+	EmuOpMark(*this, "op-clear-color", range_count, EmuOpHandle(image));
 	if (m_stream == nullptr) {
 		m_direct.clearColorImage(image, layout, color, range_count, ranges);
 		return;
@@ -366,6 +423,7 @@ void CommandRecorder::clearDepthStencilImage(vk::Image image, vk::ImageLayout la
                                              const vk::ClearDepthStencilValue* value,
                                              uint32_t                          range_count,
                                              const vk::ImageSubresourceRange*  ranges) const {
+	EmuOpMark(*this, "op-clear-depth", range_count, EmuOpHandle(image));
 	if (m_stream == nullptr) {
 		m_direct.clearDepthStencilImage(image, layout, value, range_count, ranges);
 		return;

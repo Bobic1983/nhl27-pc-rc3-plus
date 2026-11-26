@@ -17,6 +17,9 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <magic_enum.hpp>
 #include <vector>
@@ -57,6 +60,65 @@ struct OutputClock {
 		return deadline;
 	}
 };
+
+// Own 7.1 -> stereo downmix (NHL 27 PC, 12.11.2026). Without it SDL3 folds 8 channels into a
+// stereo device with SDL_Convert71ToStereo: front 0.21 (-13.5 dB), centre 0.15 (-16.5 dB), so the
+// whole mix gets quiet and the commentator (centre) loses most against the effects spread over the
+// other channels. Here: front at full level, centre at full level on both sides, surround -3 dB,
+// LFE dropped, followed by a peak limiter instead of fixed attenuation.
+//   KYTY_AUDIO_DOWNMIX=0          keep the old behaviour (SDL downmix)
+//   KYTY_AUDIO_DOWNMIX=1          own downmix only for a stereo device (default)
+//   KYTY_AUDIO_DOWNMIX=2          always own stereo downmix, also for 7.1 devices such as Dolby Atmos for
+//                                 Headphones (Atmos then gets a plain stereo mix with the commentator centred)
+//   KYTY_AUDIO_CENTER_DB=<dB>     centre gain (default 0)
+//   KYTY_AUDIO_SURROUND_DB=<dB>   side/back gain (default -3)
+//   KYTY_AUDIO_LFE_DB=<dB|off>    LFE gain (default off)
+//   KYTY_AUDIO_GAIN_DB=<dB>       master gain for every output path (default 0, up to +36); above 0 dB a
+//                                 peak limiter keeps loud moments (goal horn, crowd) from clipping
+struct DownmixSettings {
+	bool  enabled  = true;
+	bool  always   = false;
+	float center   = 1.0f;
+	float surround = 0.7079f;
+	float lfe      = 0.0f;
+	float master   = 1.0f;
+};
+
+static float DbFromEnv(const char* name, float fallback_db, bool allow_off) {
+	const char* value = std::getenv(name);
+	if (value == nullptr || value[0] == '\0') {
+		return fallback_db <= -90.0f ? 0.0f : std::pow(10.0f, fallback_db / 20.0f);
+	}
+	if (allow_off && (std::strcmp(value, "off") == 0 || std::strcmp(value, "OFF") == 0)) {
+		return 0.0f;
+	}
+	char*       end = nullptr;
+	const float db  = std::strtof(value, &end);
+	if (end == value || !(db >= -60.0f && db <= 36.0f)) {
+		std::printf("NHL27AUDIO: ignoring %s=%s (expected -60..36 dB%s)\n", name, value, allow_off ? " or off" : "");
+		return fallback_db <= -90.0f ? 0.0f : std::pow(10.0f, fallback_db / 20.0f);
+	}
+	return std::pow(10.0f, db / 20.0f);
+}
+
+static const DownmixSettings& GetDownmixSettings() {
+	static const DownmixSettings settings = [] {
+		DownmixSettings s;
+		const char* mode = std::getenv("KYTY_AUDIO_DOWNMIX");
+		s.enabled        = !(mode != nullptr && mode[0] == '0');
+		s.always         = mode != nullptr && mode[0] == '2';
+		s.center         = DbFromEnv("KYTY_AUDIO_CENTER_DB", 0.0f, false);
+		s.surround       = DbFromEnv("KYTY_AUDIO_SURROUND_DB", -3.0f, false);
+		s.lfe            = DbFromEnv("KYTY_AUDIO_LFE_DB", -99.0f, true);
+		s.master         = DbFromEnv("KYTY_AUDIO_GAIN_DB", 0.0f, false);
+		std::printf("NHL27AUDIO: own stereo downmix %s (centre x%.3f, surround x%.3f, lfe x%.3f); master gain x%.3f (%+.1f dB)\n",
+		            !s.enabled ? "off (SDL)" : s.always ? "always (mode 2)" : "for stereo devices (mode 1)",
+		            s.center, s.surround, s.lfe, s.master, 20.0 * std::log10(std::max(s.master, 1e-6f)));
+		std::fflush(stdout);
+		return s;
+	}();
+	return settings;
+}
 
 static bool audio_out_port_type_is_valid(int type) {
 	return (type >= AUDIO_OUT_PORT_TYPE_MAIN && type <= AUDIO_OUT_PORT_TYPE_PADSPK) ||
@@ -130,6 +192,15 @@ private:
 		bool        queue_primed = false;
 		int         channels_num = 0;
 		int         volume[12]   = {};
+		bool        downmix_stereo = false; // guest >2 channels, own downmix to a stereo device
+
+		// Downmix limiter state and statistics (only touched by the thread that outputs this port).
+		mutable float    limiter_gain   = 1.0f;
+		mutable float    limiter_min    = 1.0f;
+		mutable uint64_t mix_frames     = 0;
+		mutable uint64_t limited_frames = 0; // frames where the limiter (re)attacked
+		mutable uint64_t reduced_1db    = 0; // frames played with the limiter more than 1 dB down
+		mutable uint64_t reduced_3db    = 0; // frames played with the limiter more than 3 dB down
 
 		SDL_AudioStream*                      stream  = nullptr;
 		Controller::DualSenseHaptics::Stream* haptics = nullptr;
@@ -165,6 +236,8 @@ private:
 	static const void*     PrepareOutputBuffer(const PortOut& port, const void* data,
 	                                           std::vector<uint8_t>* buffer, float gain,
 	                                           const float* gains);
+	static const void*     DownmixToStereo(const PortOut& port, const void* data, std::vector<uint8_t>* buffer,
+	                                       const double* scales, bool reorder);
 	static bool QueueSdlAudio(PortOut* port, const void* data, bool blocking, float gain,
 	                          const float* gains);
 };
@@ -257,6 +330,9 @@ uint32_t Audio::BytesPerSample(Format format) {
 
 uint32_t Audio::OutputChannels(const PortOut& port) {
 	// SDL only takes up to 8 channels. Keep the guest buffer's channel count separate.
+	if (port.downmix_stereo) {
+		return 2;
+	}
 	return std::min(port.channels_num, 8);
 }
 
@@ -272,10 +348,36 @@ bool Audio::OpenSdlDevice(PortOut* port) {
 		return false;
 	}
 
+	// Decide once per port whether we downmix ourselves: only for a stereo (or mono) device.
+	SDL_AudioSpec device_spec {};
+	int           device_frames = 0;
+	const bool    have_device_format =
+	    SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device_spec, &device_frames);
+	const auto& mix      = GetDownmixSettings();
+	port->downmix_stereo = mix.enabled && port->channels_num > 2 &&
+	                       (mix.always || (have_device_format && device_spec.channels <= 2));
+	port->limiter_gain   = 1.0f;
+	port->limiter_min    = 1.0f;
+	port->mix_frames     = 0;
+	port->limited_frames = 0;
+	port->reduced_1db    = 0;
+	port->reduced_3db    = 0;
+
 	SDL_AudioSpec desired {};
 	desired.freq     = static_cast<int>(port->freq);
 	desired.format   = SdlFormat(port->format);
 	desired.channels = static_cast<int>(OutputChannels(*port));
+
+	std::printf("NHL27AUDIO: port type=%d guest=%d ch %u Hz -> stream %d ch; device %d ch %d Hz%s; %s\n",
+	            port->type, port->channels_num, port->freq, desired.channels,
+	            have_device_format ? device_spec.channels : -1, have_device_format ? device_spec.freq : -1,
+	            have_device_format ? "" : " (format unknown)",
+	            port->downmix_stereo                         ? "own downmix"
+	            : (port->channels_num > desired.channels ||
+	               (have_device_format && device_spec.channels < desired.channels))
+	                ? "SDL downmix"
+	                : "no downmix");
+	std::fflush(stdout);
 
 	port->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired, nullptr,
 	                                         nullptr);
@@ -319,12 +421,18 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 	const auto bytes_per_sample = BytesPerSample(port.format);
 	const bool reorder          = channels >= 8 && !FormatIsStd(port.format);
 
+	const auto& mix = GetDownmixSettings();
+
 	std::array<double, 12> scales {};
 	bool                   volume_changed = false;
 	for (uint32_t ch = 0; ch < channels; ch++) {
 		scales[ch] = (static_cast<double>(port.volume[ch]) / 32768.0) * gain *
-		             (gains != nullptr ? gains[ch] : 1.0f);
+		             (gains != nullptr ? gains[ch] : 1.0f) * mix.master;
 		volume_changed |= scales[ch] != 1.0;
+	}
+
+	if (port.downmix_stereo) {
+		return DownmixToStereo(port, data, buffer, scales.data(), reorder);
 	}
 
 	if (!volume_changed && !reorder) {
@@ -336,23 +444,52 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 	// SDL wants back speakers before side speakers; non-STD PCM has them reversed.
 	static constexpr uint32_t SDL_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
 
+	// KYTY_AUDIO_GAIN_DB above 0 dB: peak limiter over all output channels (instant attack,
+	// ~250 ms release), the same as in DownmixToStereo.
+	const bool  limit     = mix.master > 1.0f;
+	const float threshold = 0.966f; // -0.3 dBFS
+	const float release   = port.freq != 0 ? 1.0f - std::exp(-1.0f / (0.25f * static_cast<float>(port.freq)))
+	                                       : 0.0001f;
+	float       lim_gain  = port.limiter_gain;
+	auto        limiter   = [&](float peak) {
+        if (peak * lim_gain > threshold) {
+            lim_gain = threshold / peak;
+            port.limited_frames++;
+        } else {
+            lim_gain += (1.0f - lim_gain) * release;
+        }
+        port.limiter_min = std::min(port.limiter_min, lim_gain);
+        port.reduced_1db += lim_gain < 0.8913f ? 1 : 0;
+        port.reduced_3db += lim_gain < 0.7079f ? 1 : 0;
+        return lim_gain;
+	};
+
 	if (FormatIsFloat(port.format)) {
 		auto*       dst = reinterpret_cast<float*>(buffer->data());
 		const auto* src = static_cast<const float*>(data);
 
 		for (uint32_t frame = 0; frame < frames; frame++) {
+			float* out = dst + static_cast<size_t>(frame) * output_channels;
 			for (uint32_t ch = 0; ch < output_channels; ch++) {
 				const auto src_ch = reorder ? SDL_8CH_MAP[ch] : ch;
-				dst[frame * output_channels + ch] =
-				    static_cast<float>(src[frame * channels + src_ch] * scales[src_ch]);
+				out[ch]           = static_cast<float>(src[frame * channels + src_ch] * scales[src_ch]);
 			}
 			if (channels == 12) {
 				// Add the four top channels to their front/back channels, turning 12 into 8.
 				// SDL handles the rest if the output device has fewer channels.
 				static constexpr uint32_t HEIGHT_DST[4] = {0, 1, 4, 5};
 				for (uint32_t ch = 0; ch < 4; ch++) {
-					dst[frame * output_channels + HEIGHT_DST[ch]] +=
-					    static_cast<float>(src[frame * channels + 8 + ch] * scales[8 + ch]);
+					out[HEIGHT_DST[ch]] += static_cast<float>(src[frame * channels + 8 + ch] * scales[8 + ch]);
+				}
+			}
+			if (limit) {
+				float peak = 0.0f;
+				for (uint32_t ch = 0; ch < output_channels; ch++) {
+					peak = std::max(peak, std::fabs(out[ch]));
+				}
+				const float g = limiter(peak);
+				for (uint32_t ch = 0; ch < output_channels; ch++) {
+					out[ch] *= g;
 				}
 			}
 		}
@@ -361,13 +498,124 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
 		const auto* src = static_cast<const int16_t*>(data);
 
 		for (uint32_t frame = 0; frame < frames; frame++) {
+			double samples[8] {};
+			double peak = 0.0;
 			for (uint32_t ch = 0; ch < output_channels; ch++) {
 				const auto src_ch = reorder ? SDL_8CH_MAP[ch] : ch;
-				const double sample = src[frame * channels + src_ch] * scales[src_ch];
-				dst[frame * output_channels + ch] = static_cast<int16_t>(
-				    std::clamp(sample, -32768.0, 32767.0));
+				samples[ch]       = src[frame * channels + src_ch] * scales[src_ch];
+				peak              = std::max(peak, std::fabs(samples[ch]));
+			}
+			const double g = limit ? limiter(static_cast<float>(peak / 32768.0)) : 1.0;
+			for (uint32_t ch = 0; ch < output_channels; ch++) {
+				dst[frame * output_channels + ch] =
+				    static_cast<int16_t>(std::clamp(samples[ch] * g, -32768.0, 32767.0));
 			}
 		}
+	}
+
+	if (limit) {
+		port.limiter_gain = lim_gain;
+		port.mix_frames += frames;
+		if (port.freq != 0 && port.mix_frames >= static_cast<uint64_t>(port.freq) * 60) {
+			const double all = static_cast<double>(port.mix_frames);
+			std::printf("NHL27AUDIOMIX: port type=%d path=sdl last 60 s: attack %.1f%%, below -1 dB %.1f%%, below -3 dB %.1f%% "
+			            "of frames, deepest %.1f dB\n",
+			            port.type, 100.0 * static_cast<double>(port.limited_frames) / all,
+			            100.0 * static_cast<double>(port.reduced_1db) / all, 100.0 * static_cast<double>(port.reduced_3db) / all,
+			            20.0 * std::log10(std::max(port.limiter_min, 1e-6f)));
+			std::fflush(stdout);
+			port.mix_frames     = 0;
+			port.limited_frames = 0;
+			port.reduced_1db    = 0;
+			port.reduced_3db    = 0;
+			port.limiter_min    = 1.0f;
+		}
+	}
+
+	return buffer->data();
+}
+
+const void* Audio::DownmixToStereo(const PortOut& port, const void* data, std::vector<uint8_t>* buffer,
+                                   const double* scales, bool reorder) {
+	const auto  frames           = port.samples_num;
+	const auto  channels         = static_cast<uint32_t>(port.channels_num);
+	const auto  in_channels      = std::min(channels, 8u);
+	const bool  is_float         = FormatIsFloat(port.format);
+	const auto  bytes_per_sample = BytesPerSample(port.format);
+	const auto& mix              = GetDownmixSettings();
+
+	buffer->resize(static_cast<size_t>(frames) * 2 * bytes_per_sample);
+
+	// Same channel order as the SDL path: FL FR FC LFE BL BR SL SR (non-STD PCM swaps back/side).
+	static constexpr uint32_t SDL_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
+	static constexpr uint32_t HEIGHT_DST[4]  = {0, 1, 4, 5};
+
+	constexpr float threshold = 0.966f; // -0.3 dBFS
+	const float     release   = port.freq != 0 ? 1.0f - std::exp(-1.0f / (0.25f * static_cast<float>(port.freq)))
+	                                           : 0.0001f; // ~250 ms back to unity
+
+	const auto* src_f = static_cast<const float*>(data);
+	const auto* src_i = static_cast<const int16_t*>(data);
+	auto*       dst_f = reinterpret_cast<float*>(buffer->data());
+	auto*       dst_i = reinterpret_cast<int16_t*>(buffer->data());
+
+	float gain = port.limiter_gain;
+	for (uint32_t frame = 0; frame < frames; frame++) {
+		float in[8] = {};
+		for (uint32_t ch = 0; ch < in_channels; ch++) {
+			const auto   src_ch = reorder ? SDL_8CH_MAP[ch] : ch;
+			const size_t at     = static_cast<size_t>(frame) * channels + src_ch;
+			const double s      = is_float ? static_cast<double>(src_f[at]) : src_i[at] / 32768.0;
+			in[ch]              = static_cast<float>(s * scales[src_ch]);
+		}
+		if (channels == 12 && is_float) {
+			for (uint32_t ch = 0; ch < 4; ch++) {
+				in[HEIGHT_DST[ch]] += static_cast<float>(
+				    src_f[static_cast<size_t>(frame) * channels + 8 + ch] * scales[8 + ch]);
+			}
+		}
+
+		float left  = in[0] + mix.center * in[2] + mix.lfe * in[3] + mix.surround * (in[4] + in[6]);
+		float right = in[1] + mix.center * in[2] + mix.lfe * in[3] + mix.surround * (in[5] + in[7]);
+
+		// Peak limiter: instant attack, smooth release.
+		const float peak = std::max(std::fabs(left), std::fabs(right));
+		if (peak * gain > threshold) {
+			gain = threshold / peak;
+			port.limited_frames++;
+		} else {
+			gain += (1.0f - gain) * release;
+		}
+		port.limiter_min = std::min(port.limiter_min, gain);
+		port.reduced_1db += gain < 0.8913f ? 1 : 0;
+		port.reduced_3db += gain < 0.7079f ? 1 : 0;
+		left *= gain;
+		right *= gain;
+
+		if (is_float) {
+			dst_f[frame * 2 + 0] = left;
+			dst_f[frame * 2 + 1] = right;
+		} else {
+			dst_i[frame * 2 + 0] = static_cast<int16_t>(std::clamp(left * 32768.0f, -32768.0f, 32767.0f));
+			dst_i[frame * 2 + 1] = static_cast<int16_t>(std::clamp(right * 32768.0f, -32768.0f, 32767.0f));
+		}
+	}
+	port.limiter_gain = gain;
+
+	port.mix_frames += frames;
+	if (port.freq != 0 && port.mix_frames >= static_cast<uint64_t>(port.freq) * 60) {
+		const double all = static_cast<double>(port.mix_frames);
+		std::printf("NHL27AUDIOMIX: port type=%d path=own-stereo last 60 s: attack %.1f%%, below -1 dB %.1f%%, below -3 dB "
+		            "%.1f%% of frames, deepest %.1f dB\n",
+		            port.type, 100.0 * static_cast<double>(port.limited_frames) / all,
+		            100.0 * static_cast<double>(port.reduced_1db) / all, 100.0 * static_cast<double>(port.reduced_3db) / all,
+		            20.0 * std::log10(std::max(port.limiter_min, 1e-6f)));
+		std::fflush(stdout);
+		port.mix_frames     = 0;
+		port.limited_frames = 0;
+		port.reduced_1db    = 0;
+		port.reduced_3db    = 0;
+		port.limiter_min    = 1.0f;
 	}
 
 	return buffer->data();

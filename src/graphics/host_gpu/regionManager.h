@@ -9,6 +9,7 @@
 #include <bit>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #if defined(_MSC_VER)
@@ -38,8 +39,17 @@ class TrackingSpinLock final {
 public:
 	void lock() noexcept {
 		const auto thread = CurrentThread();
+		uint32_t   spins  = 0;
 		while (m_lock.test_and_set(std::memory_order_acquire)) {
 			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
+			// D2n (22.11.2026): the holder changes page protection (a system call) under this lock.
+			// With a dozen guest threads faulting into one region, pure spinning kept every core
+			// busy and the holder off the CPU: all of them stood still 1-2.6 s (NHL27FAULTSLOT:
+			// 12 threads in w-coalesce). After a short spin, give the core away.
+			if (++spins > 256) {
+				std::this_thread::yield();
+				continue;
+			}
 #if defined(__x86_64__) || defined(_M_X64)
 			_mm_pause();
 #elif defined(_M_ARM64)

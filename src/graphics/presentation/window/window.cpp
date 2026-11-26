@@ -261,6 +261,9 @@ static void GameEventMouse([[maybe_unused]] const EventMouse& mb) {
 		}
 
 		HostInputMouseButton(mouse_button, mb.down);
+		if (!mb.touch) {
+			(void) HostInputMenuMouseButton(mouse_button, mb.down);
+		}
 		if (!mb.touch && mb.left) {
 			HostInputMouseTouchPad(mb.down, static_cast<float>(mb.x), static_cast<float>(mb.y));
 		}
@@ -615,6 +618,11 @@ void WindowContext::ProcessEvent(double time_s) {
 			mb.timestamp_seconds = time_s;
 
 			GameEventMouse(mb);
+
+			if (!mb.touch) {
+				HostInputMenuMouseWheel(event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y
+				                                                                       : event->wheel.y);
+			}
 
 			break;
 		}

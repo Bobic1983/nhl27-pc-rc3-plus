@@ -2,11 +2,14 @@
 
 #include "common/assert.h"
 #include "common/experiments.h"
+#include "common/hitchWhy.h"
 #include "common/hostException.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/runtimeFlags.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/d2iDiag.h"
+#include "graphics/guest_gpu/d2jDiag.h"
 #include "graphics/guest_gpu/stageStats.h"
 #include "graphics/host_gpu/pageWriteSeq.h"
 #include "graphics/host_gpu/renderer/frameBreakdown.h"
@@ -89,6 +92,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 			return false;
 		}
 	}
+	const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Cause::Fault); // D2d
+	const D2iFaultScope          d2i_fault(fault_vaddr, access == PageFaultAccess::Write); // D2i/D2k: the stall watchdog samples threads stuck here
+	// D2k: a CPU access to the page of a watched indirect argument record (counts are those before it).
+	D2kNoteCpuEvent(fault_vaddr & ~uint64_t {0xfff}, 0x1000, access == PageFaultAccess::Write ? "cpu-wfault" : "cpu-rfault");
 	ProtectStats::CountFault(access == PageFaultAccess::Write);
 	if (access == PageFaultAccess::Write && CpReadDebugEnabled()) {
 		ProtectStats::NoteWriteFaultPage(fault_vaddr);
@@ -160,15 +167,19 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 				}
 			}
 		};
+		D2iFaultPhase("w-coalesce"); // D2l
 		release_window();
 		{
+			D2iFaultPhase("w-buffer-inv");
 			FrameBreakdown::FaultTimer t(FrameBreakdown::g_fault_cost.buf_inv_ns);
 			m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
 		}
 		{
+			D2iFaultPhase("w-texture-inv");
 			FrameBreakdown::FaultTimer t(FrameBreakdown::g_fault_cost.tex_inv_ns);
 			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
 		}
+		D2iFaultPhase("w-ahead-heap");
 		// KYTY_FAULT_AHEAD: streaming writers (ring buffers) fault on every page they touch
 		// each frame, and each page is re-protected after its upload. Unprotect the next
 		// pages of the buffer tracker up front so one fault covers the run.
@@ -182,6 +193,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 	} else {
 		FrameBreakdown::FaultTimer t(FrameBreakdown::g_fault_cost.rd_readmem_ns);
+		D2iFaultPhase("r-read-memory"); // D2l: GPU data back to the CPU
 		if (GuestGpu::IsGpuThread()) {
 			LibKernel::Memory::NoteReadFaultPage(fault_vaddr);
 		}
@@ -276,6 +288,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     vaddr, size);
 	}
 	const auto unmap = [this, vaddr, size] {
+		const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Cause::Unmap); // D2d
 		// Finishing the GPU protects GPU writes to the range. Queued GPU work only reads cached
 		// copies, host-only completions (cache bookkeeping, flips, interrupts) never touch the
 		// range, and completions writing guest memory (downloads) skip what was unmapped since

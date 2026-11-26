@@ -24,6 +24,8 @@ void               HostInputShutdown();
 void               HostInputKey(int key_code, bool down);
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputMouseTouchPad(bool down, float x, float y);
+[[nodiscard]] bool HostInputMenuMouseButton(uint8_t mouse_button, bool down);
+void               HostInputMenuMouseWheel(float y);
 void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);

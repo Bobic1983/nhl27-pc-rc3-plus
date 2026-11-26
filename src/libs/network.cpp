@@ -12,6 +12,9 @@
 #ifdef s_addr
 #undef s_addr
 #endif
+#ifdef GetUserName
+#undef GetUserName // windows.h maps it to GetUserNameA; Config::GetUserName is meant
+#endif
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -42,6 +45,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -54,6 +58,25 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <atomic>
+#include <cstdio>
+
+// D2h (21.11.2026, measurement only): the first 6 calls of every function here go to the log as
+// NHL27NP lines, to find which network/NP query makes NHL 27 show "sign-in required".
+#undef PRINT_NAME
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define PRINT_NAME()                                                                               \
+	do {                                                                                           \
+		static std::atomic<int> nhl27_np_calls {0};                                                \
+		if (nhl27_np_calls.fetch_add(1, std::memory_order_relaxed) < 6) {                          \
+			std::printf("NHL27NP: %s\n", __func__);                                                \
+			std::fflush(stdout);                                                                   \
+		}                                                                                          \
+		if (PRINT_NAME_ENABLED) {                                                                  \
+			Libs::PrintName(g_library, g_module, __func__);                                        \
+		}                                                                                          \
+	} while (false)
 
 namespace Libs::Network {
 
@@ -4058,6 +4081,46 @@ constexpr int      np_error_request_not_found           = -2141913068; /* 0x8055
 constexpr int      np_error_invalid_id                  = -2141913067; /* 0x80550015 */
 constexpr int      np_request_max                       = 128;
 constexpr uint32_t np_state_signed_out                  = 1;
+constexpr uint32_t np_state_signed_in                   = 2;
+
+// NHL 27 (21.11.2026): KYTY_NP_MODE switches what the emulator reports to NP queries.
+//   0 (default) = as before: no account, signed out, unreachable.
+//   1 = account present (account ID, online ID, country, language, age), state still signed out,
+//       i.e. a PS5 with a PSN account but without internet.
+//   2 = like 1, plus signed in, reachable, NP available, premium authorized.
+// KYTY_NP_NAME sets the online ID (max 16 chars, default: --user-name). Nothing goes to a server:
+// the emulator network stays as configured (--network-connected is off).
+static int NpMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_NP_MODE");
+		int         m     = (value != nullptr && value[0] >= '0' && value[0] <= '2') ? value[0] - '0' : 0;
+		std::printf("NHL27NP: KYTY_NP_MODE=%d\n", m);
+		std::fflush(stdout);
+		return m;
+	}();
+	return mode;
+}
+
+static const std::string& NpName() {
+	static const std::string name = [] {
+		const char* value = std::getenv("KYTY_NP_NAME");
+		std::string n     = (value != nullptr && value[0] != '\0') ? std::string(value) : Config::GetUserName();
+		if (n.empty()) {
+			n = "Kyty";
+		}
+		if (n.size() > 16) {
+			n.resize(16);
+		}
+		return n;
+	}();
+	return name;
+}
+
+constexpr uint64_t np_fake_account_id = 0x0000000B0B1C2700ull;
+
+static uint32_t np_current_state() {
+	return NpMode() >= 2 ? np_state_signed_in : np_state_signed_out;
+}
 
 struct NpStateCallback {
 	NpStateCallbackA callback = nullptr;
@@ -4133,6 +4196,23 @@ static int np_complete_signed_out_locked(NpRequest* request) {
 	return (request->async ? OK : np_error_signed_out);
 }
 
+// Completes a request successfully (KYTY_NP_MODE >= 1).
+static int np_complete_ok_locked(NpRequest* request) {
+	if (request->state == NpRequestState::Complete) {
+		request->result = np_error_invalid_argument;
+		return np_error_invalid_argument;
+	}
+	if (request->state == NpRequestState::Aborted) {
+		request->result = np_error_aborted;
+		return np_error_aborted;
+	}
+
+	request->state  = NpRequestState::Complete;
+	request->result = OK;
+
+	return OK;
+}
+
 int KYTY_SYSV_ABI NpCheckCallback() {
 	PRINT_NAME();
 
@@ -4144,7 +4224,7 @@ int KYTY_SYSV_ABI NpCheckCallback() {
 		}
 	}
 	for (const auto& entry: pending) {
-		entry.callback(Config::GetUserId(), np_state_signed_out, entry.userdata);
+		entry.callback(Config::GetUserId(), np_current_state(), entry.userdata);
 	}
 
 	return OK;
@@ -4244,6 +4324,11 @@ int KYTY_SYSV_ABI NpGetNpId(int user_id, NpId* np_id) {
 	// np_id->handle.term = 0;
 	std::memset(np_id, 0, sizeof(*np_id));
 
+	if (NpMode() >= 1) {
+		std::memcpy(np_id->handle.data, NpName().data(), NpName().size());
+		return OK;
+	}
+
 	// return OK;
 	return np_error_signed_out;
 }
@@ -4260,6 +4345,11 @@ int KYTY_SYSV_ABI NpGetOnlineId(int user_id, NpOnlineId* online_id) {
 	// online_id->term = 0;
 	std::memset(online_id, 0, sizeof(*online_id));
 
+	if (NpMode() >= 1) {
+		std::memcpy(online_id->data, NpName().data(), NpName().size());
+		return OK;
+	}
+
 	// return OK;
 	return np_error_signed_out;
 }
@@ -4273,6 +4363,11 @@ int KYTY_SYSV_ABI NpGetAccountIdA(int user_id, uint64_t* account_id) {
 
 	// *account_id = 0x00000000feedfaceull;
 	*account_id = 0;
+
+	if (NpMode() >= 1) {
+		*account_id = np_fake_account_id;
+		return OK;
+	}
 
 	// return OK;
 	return np_error_signed_out;
@@ -4289,6 +4384,12 @@ int KYTY_SYSV_ABI NpGetAccountCountryA(int user_id, void* country_code) {
 	std::memset(code, 0, sizeof(*code));
 	// code->data[0] = '';
 	// code->data[1] = 'S';
+
+	if (NpMode() >= 1) {
+		code->data[0] = 'd';
+		code->data[1] = 'e';
+		return OK;
+	}
 
 	// return OK;
 	return np_error_signed_out;
@@ -4308,6 +4409,16 @@ int KYTY_SYSV_ABI NpGetAccountAge(int req_id, int user_id, uint8_t* age) {
 	// *age = 21;
 	*age = 0;
 
+	if (NpMode() >= 1) {
+		std::lock_guard lock(g_np_request_mutex);
+		auto*           request = np_get_request_locked(req_id);
+		if (request == nullptr) {
+			return np_error_request_not_found;
+		}
+		*age = 30;
+		return np_complete_ok_locked(request);
+	}
+
 	// return OK;
 	return np_error_signed_out;
 }
@@ -4325,8 +4436,19 @@ int KYTY_SYSV_ABI NpGetAccountLanguage2(int req_id, int user_id, void* language_
 
 	std::lock_guard lock(g_np_request_mutex);
 
-	if (np_get_request_locked(req_id) == nullptr) {
+	auto* request = np_get_request_locked(req_id);
+	if (request == nullptr) {
 		return np_error_request_not_found;
+	}
+
+	if (NpMode() >= 1) {
+		// Language code "de" (console language 4). Only the first 3 bytes are written, the
+		// exact size of the PS5 structure is not known.
+		auto* code = static_cast<char*>(language_code);
+		code[0]    = 'd';
+		code[1]    = 'e';
+		code[2]    = '\0';
+		return np_complete_ok_locked(request);
 	}
 
 	return np_error_signed_out;
@@ -4428,6 +4550,10 @@ int KYTY_SYSV_ABI NpCheckNpAvailability(int req_id, const char* user, void* resu
 		return np_error_request_not_found;
 	}
 
+	if (NpMode() >= 2) {
+		return np_complete_ok_locked(request);
+	}
+
 	// return OK;
 	return np_complete_signed_out_locked(request);
 }
@@ -4449,6 +4575,10 @@ int KYTY_SYSV_ABI NpCheckNpReachability(int req_id, int user_id) {
 	auto* request = np_get_request_locked(req_id);
 	if (request == nullptr) {
 		return np_error_request_not_found;
+	}
+
+	if (NpMode() >= 2) {
+		return np_complete_ok_locked(request);
 	}
 
 	// return OK;
@@ -4521,6 +4651,11 @@ int KYTY_SYSV_ABI NpCheckPremium(int req_id, const NpCheckPremiumParameter* para
 	std::memset(result, 0, sizeof(*result));
 	// result->authorized = true;
 
+	if (NpMode() >= 2) {
+		result->authorized = true;
+		return np_complete_ok_locked(request);
+	}
+
 	// request->state  = NpRequestState::Complete;
 	// request->result = OK;
 
@@ -4535,7 +4670,7 @@ int KYTY_SYSV_ABI NpGetState(int user_id, uint32_t* state) {
 
 	LOGF("\t user_id = %d\n", user_id);
 
-	*state = np_state_signed_out;
+	*state = np_current_state();
 
 	return OK;
 }
@@ -4550,7 +4685,7 @@ int KYTY_SYSV_ABI NpGetNpReachabilityState(int user_id, uint32_t* state) {
 	LOGF("\t user_id = %d\n", user_id);
 
 	// *state = 2; // SCE_NP_REACHABILITY_STATE_REACHABLE
-	*state = 0; // SCE_NP_REACHABILITY_STATE_UNAVAILABLE
+	*state = (NpMode() >= 2 ? 2 : 0); // 2 = REACHABLE, 0 = UNAVAILABLE
 
 	return OK;
 }
@@ -4564,7 +4699,7 @@ int KYTY_SYSV_ABI NpHasSignedUp(int user_id, bool* has_signed_up) {
 
 	LOGF("\t user_id = %d\n", user_id);
 
-	*has_signed_up = false;
+	*has_signed_up = (NpMode() >= 1);
 
 	return OK;
 }

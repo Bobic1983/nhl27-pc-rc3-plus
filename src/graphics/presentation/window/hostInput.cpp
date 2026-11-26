@@ -496,6 +496,58 @@ bool TouchPadModeActive() {
 	return g_mouse_touchpad.enabled || g_gamepad_touchpad.enabled;
 }
 
+// NHL 27 (21.11.2026): KYTY_MOUSE_MENU=1 lets the mouse drive menus. Wheel up/down = D-pad
+// up/down (one short press per notch), left button = Cross, right button = Circle. Default off.
+// Inactive while the mouse is the touchpad (F6) or the right stick (F7). Runs on the SDL thread.
+constexpr uint64_t MENU_WHEEL_HOLD_MS = 80;
+constexpr uint64_t MENU_WHEEL_GAP_MS  = 60;
+constexpr int      MENU_WHEEL_MAX     = 5;
+
+struct MenuMouseState {
+	float    accum   = 0.0f;
+	int      pending = 0; // > 0: notches up, < 0: notches down
+	uint32_t button  = 0;
+	bool     pressed = false;
+	uint64_t next    = 0;
+};
+
+MenuMouseState g_menu_mouse;
+
+bool MenuMouseEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MOUSE_MENU");
+		const bool  on    = value != nullptr && value[0] == '1';
+		std::printf("NHL27MOUSE: KYTY_MOUSE_MENU=%d\n", on ? 1 : 0);
+		std::fflush(stdout);
+		return on;
+	}();
+	return enabled;
+}
+
+int PollMenuMouse(uint64_t now_ms) {
+	auto& m = g_menu_mouse;
+	if (m.pressed) {
+		if (now_ms < m.next) {
+			return static_cast<int>(m.next - now_ms);
+		}
+		SetButton(m.button, false);
+		m.pressed = false;
+		m.next    = now_ms + MENU_WHEEL_GAP_MS;
+	}
+	if (m.pending == 0) {
+		return -1;
+	}
+	if (now_ms < m.next) {
+		return static_cast<int>(m.next - now_ms);
+	}
+	m.button = m.pending > 0 ? Controller::PAD_BUTTON_UP : Controller::PAD_BUTTON_DOWN;
+	m.pending += m.pending > 0 ? -1 : 1;
+	SetButton(m.button, true);
+	m.pressed = true;
+	m.next    = now_ms + MENU_WHEEL_HOLD_MS;
+	return static_cast<int>(MENU_WHEEL_HOLD_MS);
+}
+
 uint32_t DefaultKeyboardButton(int key_code) {
 	switch (NormalizeKey(static_cast<SDL_Keycode>(key_code))) {
 		case SDLK_UP: return Controller::PAD_BUTTON_UP;
@@ -883,6 +935,50 @@ void HostInputMouseButton(uint8_t mouse_button, bool down) {
 	}
 }
 
+bool HostInputMenuMouseButton(uint8_t mouse_button, bool down) {
+	if (!MenuMouseEnabled() || g_mouse.enabled || TouchPadModeActive()) {
+		return false;
+	}
+	uint32_t button = 0;
+	if (mouse_button == SDL_BUTTON_LEFT) {
+		button = Controller::PAD_BUTTON_CROSS;
+	} else if (mouse_button == SDL_BUTTON_RIGHT) {
+		button = Controller::PAD_BUTTON_CIRCLE;
+	}
+	if (button == 0) {
+		return false;
+	}
+	SetButton(button, down);
+	return true;
+}
+
+void HostInputMenuMouseWheel(float y) {
+	if (!MenuMouseEnabled() || g_mouse.enabled || TouchPadModeActive()) {
+		return;
+	}
+	auto& m = g_menu_mouse;
+	if ((y > 0.0f && m.accum < 0.0f) || (y < 0.0f && m.accum > 0.0f)) {
+		m.accum = 0.0f; // direction changed: drop the remainder
+	}
+	m.accum += y;
+	int notches = 0;
+	while (m.accum >= 1.0f) {
+		m.accum -= 1.0f;
+		notches++;
+	}
+	while (m.accum <= -1.0f) {
+		m.accum += 1.0f;
+		notches--;
+	}
+	if (notches == 0) {
+		return;
+	}
+	if ((notches > 0) != (m.pending > 0)) {
+		m.pending = 0; // direction changed: drop queued notches
+	}
+	m.pending = std::clamp(m.pending + notches, -MENU_WHEEL_MAX, MENU_WHEEL_MAX);
+}
+
 void HostInputMouseTouchPad(bool down, float x, float y) {
 	RecordMouseTouchPadPosition(x, y);
 	{
@@ -1137,6 +1233,9 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	}
 	if (const int touch_timeout = PollGamepadTouchPad(SDL_GetTicks()); touch_timeout >= 0) {
 		timeout = timeout < 0 ? touch_timeout : std::min(timeout, touch_timeout);
+	}
+	if (const int menu_timeout = PollMenuMouse(SDL_GetTicks()); menu_timeout >= 0) {
+		timeout = timeout < 0 ? menu_timeout : std::min(timeout, menu_timeout);
 	}
 	timeout              = timeout < 0 ? max_wait_ms : std::min(timeout, max_wait_ms);
 	const bool has_event = SDL_WaitEventTimeout(event, timeout);

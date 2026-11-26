@@ -16,6 +16,24 @@
 #include <string>
 #include <vector>
 
+#include <atomic>
+#include <cstdio>
+
+// D2h (21.11.2026, measurement only): see network.cpp (NHL27NP lines, first 6 calls per function).
+#undef PRINT_NAME
+// NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
+#define PRINT_NAME()                                                                               \
+	do {                                                                                           \
+		static std::atomic<int> nhl27_np_calls {0};                                                \
+		if (nhl27_np_calls.fetch_add(1, std::memory_order_relaxed) < 6) {                          \
+			std::printf("NHL27NP: %s\n", __func__);                                                \
+			std::fflush(stdout);                                                                   \
+		}                                                                                          \
+		if (PRINT_NAME_ENABLED) {                                                                  \
+			Libs::PrintName(g_library, g_module, __func__);                                        \
+		}                                                                                          \
+	} while (false)
+
 namespace Libs {
 
 namespace LibNpEntitlementAccess {

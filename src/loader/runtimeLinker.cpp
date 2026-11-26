@@ -89,6 +89,10 @@ bool NhlWriteGuest(uint64_t address, const void* data, uint64_t size) {
 	return true;
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && !defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 void StartNhlResolutionScale(uint64_t eboot_base) {
 	const char* env = std::getenv("KYTY_NHL_RES_SCALE");
 	if (env == nullptr || eboot_base == 0) {
@@ -99,14 +103,50 @@ void StartNhlResolutionScale(uint64_t eboot_base) {
 		::printf("NHL27RES: ignoring KYTY_NHL_RES_SCALE=%s (expected 0.25..1.0)\n", env);
 		return;
 	}
-	std::thread([eboot_base, scale] {
+	// KYTY_NHL_RES_POLL_MS=<1..50> (22.11.2026, probe B): how often the fields are checked. The game
+	// rewrites them on scene changes; with 50 ms a few frames render at its 0.91666 before the value
+	// is put back (render targets and DLSS rebuilt twice). Default 50 as before.
+	int poll_ms = 50;
+	if (const char* p = std::getenv("KYTY_NHL_RES_POLL_MS")) {
+		const int v = std::atoi(p);
+		if (v >= 1 && v <= 50) poll_ms = v;
+	}
+	::printf("NHL27RES: poll every %d ms\n", poll_ms);
+	std::thread([eboot_base, scale, poll_ms] {
 		constexpr uint64_t SlotOffset     = 0xf1ef808;
 		constexpr uint64_t ScaleOffset    = 0x170;
 		constexpr uint64_t ScaleMinOffset = 0xc0;
 		uint64_t           announced      = 0;
 		uint32_t           writes         = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// Below the default 15.6 ms timer tick a plain sleep would not wake every 1 ms; a
+		// high-resolution waitable timer does, without changing the system-wide timer resolution.
+		HANDLE timer = poll_ms < 16 ? CreateWaitableTimerExW(nullptr, nullptr,
+		                                                     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+		                                                     TIMER_ALL_ACCESS)
+		                            : nullptr;
+#endif
+		uint32_t   loops      = 0;
+		const auto loop_start = std::chrono::steady_clock::now();
 		for (;;) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			if (timer != nullptr) {
+				LARGE_INTEGER due {};
+				due.QuadPart = -static_cast<LONGLONG>(poll_ms) * 10000; // relative, 100 ns units
+				SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+				WaitForSingleObject(timer, INFINITE);
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+			}
+#else
+			std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+#endif
+			if (++loops == 2000) {
+				const double ms = std::chrono::duration<double, std::milli>(
+				                      std::chrono::steady_clock::now() - loop_start)
+				                      .count();
+				::printf("NHL27RES: measured poll interval %.2f ms (requested %d)\n", ms / loops, poll_ms);
+			}
 			uint64_t settings = 0;
 			if (!NhlReadGuest(eboot_base + SlotOffset, &settings,
 			                                            sizeof(settings)) ||
@@ -151,6 +191,239 @@ void StartNhlResolutionScale(uint64_t eboot_base) {
 			}
 		}
 	}).detach();
+}
+
+// KYTY_NHL27_ERRTRACE=1 (NHL 27 PPSA34063 v01.003.001, diagnostics only, 21.11.2026): find which
+// code path shows error 1201 ("sign-in required"). Two hooks, each logs and then continues in the
+// original function, so the game's behaviour is unchanged:
+//  - NHL27ERR: job-failure function eboot VA 0x392AE00 (rdi = job, edx = code, rcx/r8 = strings).
+//  - NHL27ERRLOOKUP: error-message lookup eboot VA 0x7EC0960 (rdi = table, rsi = error, code at
+//    [rsi+0x34]); every error popup text goes through it.
+// Each line carries the return address plus up to 4 further frames (rbp chain, read-checked).
+// The hooked prologue (position-independent pushes/mov/sub) moves into a host stub.
+constexpr uint64_t kNhlErrFuncVa = 0x392ae00;
+constexpr uint8_t  kNhlErrProlog[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                        0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x48};
+constexpr uint64_t kNhlLookupVa = 0x7ec0960;
+constexpr uint8_t  kNhlLookupProlog[15] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
+                                           0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x60};
+uint64_t           g_nhl_err_base   = 0;
+std::atomic<int>   g_nhl_err_lines {0};
+
+const char* NhlErrString(uint64_t ptr) {
+	// Only print pointers into the eboot's read-only data (string literals).
+	const uint64_t lo = g_nhl_err_base + 0xbfb0000;
+	const uint64_t hi = g_nhl_err_base + 0xbfb0000 + 0x2395dc4;
+	if (ptr < lo || ptr >= hi) return "-";
+	return reinterpret_cast<const char*>(ptr);
+}
+
+std::string NhlErrChain(uint64_t fp) {
+	std::string out;
+	for (int i = 0; i < 4 && fp != 0; i++) {
+		uint64_t frame[2] = {};
+		if ((fp & 7u) != 0 || !Common::VirtualMemory::IsReadable(fp, sizeof(frame))) break;
+		std::memcpy(frame, reinterpret_cast<const void*>(fp), sizeof(frame));
+		if (frame[1] < g_nhl_err_base || frame[1] >= g_nhl_err_base + 0xbfad8cc) break;
+		out += fmt::format(" <- eboot+0x{:x}", frame[1] - g_nhl_err_base);
+		if (frame[0] <= fp) break;
+		fp = frame[0];
+	}
+	return out;
+}
+
+KYTY_SYSV_ABI void NhlErrTraceLog(uint64_t caller, uint64_t code, uint64_t msg, uint64_t where,
+                                  uint64_t fp) {
+	if (g_nhl_err_lines.fetch_add(1, std::memory_order_relaxed) >= 600) return;
+	::printf("NHL27ERR code=%u (0x%x) caller=eboot+0x%llx%s msg=\"%.120s\" where=\"%.160s\"\n",
+	         static_cast<uint32_t>(code), static_cast<uint32_t>(code),
+	         static_cast<unsigned long long>(caller - g_nhl_err_base), NhlErrChain(fp).c_str(),
+	         NhlErrString(msg), NhlErrString(where));
+	std::fflush(stdout);
+}
+
+KYTY_SYSV_ABI void NhlErrLookupLog(uint64_t caller, uint64_t code, uint64_t /*unused*/,
+                                   uint64_t /*unused*/, uint64_t fp) {
+	if (g_nhl_err_lines.fetch_add(1, std::memory_order_relaxed) >= 600) return;
+	::printf("NHL27ERRLOOKUP code=%u (0x%x) caller=eboot+0x%llx%s\n", static_cast<uint32_t>(code),
+	         static_cast<uint32_t>(code), static_cast<unsigned long long>(caller - g_nhl_err_base),
+	         NhlErrChain(fp).c_str());
+	std::fflush(stdout);
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// arg_load sets rdi..rcx for the log function (rdi = return address must come first).
+bool InstallNhlHook(const char* name, uint64_t va, const uint8_t* prolog, size_t prolog_size,
+                    std::initializer_list<uint8_t> arg_load, uint64_t log_fn) {
+	auto* func = reinterpret_cast<uint8_t*>(g_nhl_err_base + va);
+	if (prolog_size < 14 || std::memcmp(func, prolog, prolog_size) != 0) {
+		::printf("NHL27ERR: %s prologue at eboot+0x%llx does not match, hook off\n", name,
+		         static_cast<unsigned long long>(va));
+		return false;
+	}
+	auto* stub = static_cast<uint8_t*>(
+	    VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+	if (stub == nullptr) {
+		::printf("NHL27ERR: %s no stub memory, hook off\n", name);
+		return false;
+	}
+	std::vector<uint8_t> c;
+	auto emit   = [&c](std::initializer_list<uint8_t> bytes) { c.insert(c.end(), bytes); };
+	auto emit64 = [&c](uint64_t v) {
+		for (int i = 0; i < 8; i++) c.push_back(static_cast<uint8_t>(v >> (i * 8)));
+	};
+	// Save the argument and scratch registers (9 pushes keep rsp 16-byte aligned at the call).
+	emit({0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x50, 0x41, 0x52, 0x41, 0x53});
+	emit({0x48, 0x8b, 0x7c, 0x24, 0x48}); // mov rdi, [rsp+0x48]  (return address)
+	emit(arg_load);                       // esi, rdx, rcx
+	emit({0x49, 0x89, 0xe8});             // mov r8, rbp           (caller's frame)
+	emit({0x48, 0xb8});                   // mov rax, imm64
+	emit64(log_fn);
+	emit({0xff, 0xd0});                   // call rax
+	emit({0x41, 0x5b, 0x41, 0x5a, 0x58, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5a, 0x5e, 0x5f});
+	c.insert(c.end(), prolog, prolog + prolog_size);
+	emit({0xff, 0x25, 0x00, 0x00, 0x00, 0x00}); // jmp [rip+0]
+	emit64(g_nhl_err_base + va + prolog_size);
+	std::memcpy(stub, c.data(), c.size());
+	FlushInstructionCache(GetCurrentProcess(), stub, c.size());
+
+	// Entry: jmp [rip+0] to the stub (14 bytes) + nops over the rest of the moved prologue.
+	std::vector<uint8_t> entry(prolog_size, 0x90);
+	const uint8_t        jmp[6] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+	std::memcpy(entry.data(), jmp, sizeof(jmp));
+	const auto stub_address = reinterpret_cast<uint64_t>(stub);
+	for (int i = 0; i < 8; i++) entry[6 + i] = static_cast<uint8_t>(stub_address >> (i * 8));
+	DWORD old_protect = 0;
+	if (!VirtualProtect(func, entry.size(), PAGE_EXECUTE_READWRITE, &old_protect)) {
+		::printf("NHL27ERR: %s VirtualProtect failed, hook off\n", name);
+		return false;
+	}
+	std::memcpy(func, entry.data(), entry.size());
+	DWORD ignored = 0;
+	VirtualProtect(func, entry.size(), old_protect, &ignored);
+	FlushInstructionCache(GetCurrentProcess(), func, entry.size());
+	::printf("NHL27ERR: %s hook on (eboot+0x%llx -> stub %p)\n", name,
+	         static_cast<unsigned long long>(va), static_cast<void*>(stub));
+	std::fflush(stdout);
+	return true;
+}
+#endif
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// Replaces `replace_size` bytes at eboot+va (which must equal `expected`) with a 14-byte absolute
+// jump to a stub that runs `body` and jumps back to eboot+va+replace_size. The rest is nops.
+bool InstallNhlPatchStub(uint64_t eboot_base, const char* name, uint64_t va, const uint8_t* expected,
+                         size_t replace_size, const std::vector<uint8_t>& body) {
+	auto* site = reinterpret_cast<uint8_t*>(eboot_base + va);
+	if (replace_size < 14 || std::memcmp(site, expected, replace_size) != 0) {
+		::printf("NHL27RESHOOK: %s bytes at eboot+0x%llx do not match, hook off\n", name,
+		         static_cast<unsigned long long>(va));
+		return false;
+	}
+	auto* stub = static_cast<uint8_t*>(
+	    VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+	if (stub == nullptr) {
+		::printf("NHL27RESHOOK: %s no stub memory, hook off\n", name);
+		return false;
+	}
+	std::vector<uint8_t> c = body;
+	const uint64_t       back = eboot_base + va + replace_size;
+	c.insert(c.end(), {0xff, 0x25, 0x00, 0x00, 0x00, 0x00}); // jmp [rip+0]
+	for (int i = 0; i < 8; i++) c.push_back(static_cast<uint8_t>(back >> (i * 8)));
+	std::memcpy(stub, c.data(), c.size());
+	FlushInstructionCache(GetCurrentProcess(), stub, c.size());
+
+	std::vector<uint8_t> entry(replace_size, 0x90);
+	const uint8_t        jmp[6] = {0xff, 0x25, 0x00, 0x00, 0x00, 0x00};
+	std::memcpy(entry.data(), jmp, sizeof(jmp));
+	const auto stub_address = reinterpret_cast<uint64_t>(stub);
+	for (int i = 0; i < 8; i++) entry[6 + i] = static_cast<uint8_t>(stub_address >> (i * 8));
+	DWORD old_protect = 0;
+	if (!VirtualProtect(site, entry.size(), PAGE_EXECUTE_READWRITE, &old_protect)) {
+		::printf("NHL27RESHOOK: %s VirtualProtect failed, hook off\n", name);
+		return false;
+	}
+	std::memcpy(site, entry.data(), entry.size());
+	DWORD ignored = 0;
+	VirtualProtect(site, entry.size(), old_protect, &ignored);
+	FlushInstructionCache(GetCurrentProcess(), site, entry.size());
+	::printf("NHL27RESHOOK: %s hook on (eboot+0x%llx -> stub %p)\n", name,
+	         static_cast<unsigned long long>(va), static_cast<void*>(stub));
+	std::fflush(stdout);
+	return true;
+}
+#endif
+
+// KYTY_NHL_RES_HOOK=1 together with KYTY_NHL_RES_SCALE (22.11.2026, probe A): the renderer reads
+// GameRenderSettings.ResolutionScale (+0x170) and ResolutionScaleMin (+0xc0) once per frame in one
+// function (eboot+0x9453065 / +0x94530b5, found by static analysis of v01.003.001). The game's
+// settings system rewrites the fields (0.91666) on scene changes, and the 50 ms writer above puts
+// the value back only afterwards, so a few frames render at the other size (render targets and
+// DLSS are rebuilt twice). The hooks make both loads return the configured scale, so the renderer
+// never sees the game's value. The writer thread stays on (other readers keep the right value).
+void StartNhlResolutionHook(uint64_t eboot_base) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const char* hook  = std::getenv("KYTY_NHL_RES_HOOK");
+	const char* env   = std::getenv("KYTY_NHL_RES_SCALE");
+	if (hook == nullptr || hook[0] != '1' || env == nullptr || eboot_base == 0) {
+		return;
+	}
+	const float scale = std::strtof(env, nullptr);
+	if (!(scale >= 0.25f && scale <= 1.0f)) {
+		::printf("NHL27RESHOOK: KYTY_NHL_RES_SCALE=%s out of range, hook off\n", env);
+		return;
+	}
+	uint32_t bits = 0;
+	std::memcpy(&bits, &scale, sizeof(bits));
+	auto mov_eax = [bits](std::vector<uint8_t>& v) {
+		v.push_back(0xb8); // mov eax, imm32
+		for (int i = 0; i < 4; i++) v.push_back(static_cast<uint8_t>(bits >> (i * 8)));
+	};
+	// Site 1: vmovss xmm1,[rax+0x170] ; vmovss [rbp-0x29c],xmm1  (rax is reloaded right after)
+	static const uint8_t kScaleSite[16] = {0xc5, 0xfa, 0x10, 0x88, 0x70, 0x01, 0x00, 0x00,
+	                                       0xc5, 0xfa, 0x11, 0x8d, 0x64, 0xfd, 0xff, 0xff};
+	std::vector<uint8_t> scale_body;
+	mov_eax(scale_body);
+	scale_body.insert(scale_body.end(), {0xc5, 0xf9, 0x6e, 0xc8}); // vmovd xmm1, eax
+	scale_body.insert(scale_body.end(), kScaleSite + 8, kScaleSite + 16); // vmovss [rbp-0x29c],xmm1
+	// Site 2: vmovss xmm0,[rax+0xc0] ; vxorps xmm2 ; vcmpless xmm2,xmm0,xmm2 ; vblendvps xmm0
+	static const uint8_t kMinSite[23] = {0xc5, 0xfa, 0x10, 0x80, 0xc0, 0x00, 0x00, 0x00,
+	                                     0xc5, 0xe8, 0x57, 0xd2, 0xc5, 0xfa, 0xc2, 0xd2, 0x02,
+	                                     0xc4, 0xe3, 0x79, 0x4a, 0xc1, 0x20};
+	std::vector<uint8_t> min_body;
+	mov_eax(min_body);
+	min_body.insert(min_body.end(), {0xc5, 0xf9, 0x6e, 0xc0}); // vmovd xmm0, eax
+	min_body.insert(min_body.end(), kMinSite + 8, kMinSite + 23); // the original compare/blend
+	const bool ok1 = InstallNhlPatchStub(eboot_base, "scale", 0x9453065, kScaleSite,
+	                                     sizeof(kScaleSite), scale_body);
+	const bool ok2 = ok1 && InstallNhlPatchStub(eboot_base, "scale-min", 0x94530b5, kMinSite,
+	                                            sizeof(kMinSite), min_body);
+	::printf("NHL27RESHOOK: renderer scale locked to %g: %s\n", scale,
+	         ok1 && ok2 ? "yes" : (ok1 ? "scale only" : "no"));
+	std::fflush(stdout);
+#else
+	(void)eboot_base;
+#endif
+}
+
+void StartNhlErrorTrace(uint64_t eboot_base) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const char* env = std::getenv("KYTY_NHL27_ERRTRACE");
+	if (env == nullptr || env[0] != '1' || eboot_base == 0) {
+		return;
+	}
+	g_nhl_err_base = eboot_base;
+	// esi = edx (code), rdx = rcx (message), rcx = r8 (where)
+	InstallNhlHook("fail", kNhlErrFuncVa, kNhlErrProlog, sizeof(kNhlErrProlog),
+	               {0x89, 0xd6, 0x48, 0x89, 0xca, 0x4c, 0x89, 0xc1},
+	               reinterpret_cast<uint64_t>(&NhlErrTraceLog));
+	// esi = [rsi+0x34] (code), edx = 0, ecx = 0
+	InstallNhlHook("lookup", kNhlLookupVa, kNhlLookupProlog, sizeof(kNhlLookupProlog),
+	               {0x8b, 0x76, 0x34, 0x31, 0xd2, 0x31, 0xc9},
+	               reinterpret_cast<uint64_t>(&NhlErrLookupLog));
+#else
+	(void)eboot_base;
+#endif
 }
 
 } // namespace
@@ -1075,6 +1348,56 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			return true;
 		}
 	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// P1, KYTY_NHL27_FIX_342E6=1 (NHL 27 01.003.001 only): the game's render method at 0x907e33de0
+	// (vtable 0x90e9599f0, slot 14) uses its object field [this+0x80] without a null check
+	// ("mov rdi,[rbx+0x80]; mov rax,[rdi]" at 0x907e342df/0x907e342e6). After a scene switch the
+	// field can be empty. Instead of crashing, continue in the method's own create path at
+	// 0x907e34a8e, which builds the field from [this+0xb8] when that resource is ready and
+	// returns through the same frame (rbx = this, r15 = stack guard pointer, both unchanged).
+	if (info->type == Common::HostException::ExceptionType::AccessViolation &&
+	    info->access_violation_type == Common::HostException::AccessViolationType::Read &&
+	    info->exception_address == 0x907e342e6ull && info->access_violation_vaddr < 0x1000 &&
+	    info->rdi == 0 && info->native_context != nullptr) {
+		static const bool fix_342e6 = [] {
+			const char* value = std::getenv("KYTY_NHL27_FIX_342E6");
+			return value != nullptr && value[0] == '1';
+		}();
+		static const uint8_t expected_code[] = {0x48, 0x8b, 0xbb, 0x80, 0x00, 0x00, 0x00, // mov rdi,[rbx+0x80]
+		                                        0x48, 0x8b, 0x07,                         // mov rax,[rdi]
+		                                        0xff, 0x50, 0x78};                        // call [rax+0x78]
+		static const uint8_t expected_target[] = {0x48, 0x8b, 0xbb, 0xb8, 0x00, 0x00, 0x00}; // mov rdi,[rbx+0xb8]
+		if (fix_342e6 && IsReadableRange(0x907e342dfull, sizeof(expected_code)) &&
+		    std::memcmp(reinterpret_cast<const void*>(0x907e342dfull), expected_code, sizeof(expected_code)) == 0 &&
+		    IsReadableRange(0x907e34a8eull, sizeof(expected_target)) &&
+		    std::memcmp(reinterpret_cast<const void*>(0x907e34a8eull), expected_target, sizeof(expected_target)) == 0 &&
+		    info->rbx >= 0x10000 && IsReadableRange(info->rbx + 0x80, 8)) {
+			static std::atomic<uint64_t> fix_count {0};
+			auto*          ctx   = static_cast<CONTEXT*>(info->native_context);
+			const uint64_t field = *reinterpret_cast<const volatile uint64_t*>(info->rbx + 0x80);
+			const uint64_t count = ++fix_count;
+			if (field != 0) {
+				// Another thread filled the field meanwhile: reload it and repeat the instruction.
+				ctx->Rdi = field;
+			} else {
+				ctx->Rip = 0x907e34a8eull;
+			}
+			if (count <= 20 || count % 1000 == 0) {
+				char thread_name[64] = "(host thread)";
+				if (auto self = Libs::LibKernel::PthreadSelfOrNull(); self != nullptr) {
+					if (Libs::LibKernel::PthreadGetname(self, thread_name) != 0) {
+						std::snprintf(thread_name, sizeof(thread_name), "(unnamed guest thread)");
+					}
+				}
+				std::printf("NHL27FIX342E6: n=%llu action=%s this=0x%016llx thread=%s\n",
+				            static_cast<unsigned long long>(count), field != 0 ? "reload" : "create-path",
+				            static_cast<unsigned long long>(info->rbx), thread_name);
+				std::fflush(stdout);
+			}
+			return true;
+		}
+	}
+#endif
 	// Report whatever guest context can be read safely before terminating: which guest thread
 	// faulted, the register file, the faulting code bytes and the top of its stack.
 	{
@@ -1781,6 +2104,8 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 		}
 	}
 	StartNhlResolutionScale(m_programs.empty() ? 0 : m_programs.front()->base_vaddr);
+	StartNhlResolutionHook(m_programs.empty() ? 0 : m_programs.front()->base_vaddr);
+	StartNhlErrorTrace(m_programs.empty() ? 0 : m_programs.front()->base_vaddr);
 	Libs::Graphics::Fsr2Capture::SetEbootBase(m_programs.empty() ? 0 : m_programs.front()->base_vaddr);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
 		StartModule(libc, 0, nullptr, nullptr);

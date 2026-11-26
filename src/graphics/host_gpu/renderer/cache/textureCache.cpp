@@ -36,6 +36,7 @@
 #include <set>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -239,6 +240,58 @@ namespace {
 inline void GenCount(std::atomic<uint64_t>& counter) noexcept {
 	if (FrameBreakdown::Verbose()) counter.fetch_add(1, std::memory_order_relaxed);
 }
+
+// P2, KYTY_NHL27_FIX_STENCIL=1: a stencil plane whose depth_id names an already erased depth
+// image no longer aborts (SlotVector operator[] assert, AssociateStencil / DeleteImage). The dead
+// link is skipped and logged as NHL27FIXSTENCIL. NHL27STENCILGAP logs a deleted image that has
+// both a depth_id and stencil planes of its own (DeleteImage's else-if then leaves them behind).
+bool FixStencilEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_NHL27_FIX_STENCIL");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// First 20 lines of a kind, then every 1000th.
+bool FixStencilLogLine(std::atomic<uint64_t>& counter, uint64_t& n) {
+	n = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+	return n <= 20 || n % 1000 == 0;
+}
+
+// P3, KYTY_NHL27_STENCIL_STRICT=1: AssociateStencil matched candidates by range and extent only, so a
+// neighbouring depth image whose 64 KiB-padded range equals this stencil range was adopted as the
+// stencil plane (root of the P2/P2b cases). Real depth images and images owning stencil planes are
+// skipped; a fresh plane is created instead. Logged as NHL27STENCILSTRICT.
+bool StencilStrictEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_NHL27_STENCIL_STRICT");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// Diagnostic for NHL27IMAGE free lines: up to four return addresses as offsets into the exe
+// (resolve with kyty_emulator_clang_lld_link.map), so the path that frees an image is known.
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(unsigned long, unsigned long,
+                                                                                   void**, unsigned long*);
+extern "C" char __ImageBase;
+#endif
+void FormatFreeCallers(char* out, size_t out_size) {
+	out[0] = '\0';
+#if defined(_WIN32)
+	void*          frames[6] {};
+	const auto     count = RtlCaptureStackBackTrace(2, 4, frames, nullptr);
+	const auto     base  = reinterpret_cast<uintptr_t>(&__ImageBase);
+	size_t         used  = 0;
+	for (unsigned short i = 0; i < count && used + 24 < out_size; i++) {
+		const auto addr = reinterpret_cast<uintptr_t>(frames[i]);
+		used += static_cast<size_t>(std::snprintf(out + used, out_size - used, "%s0x%llx", i == 0 ? "" : ",",
+		                                          static_cast<unsigned long long>(addr - base)));
+	}
+#endif
+}
 } // namespace
 
 void TextureCache::BumpGeneration(uint64_t begin, uint64_t end) noexcept {
@@ -282,8 +335,99 @@ static bool ImageChurnLogLine() {
 	return lines.fetch_add(1, std::memory_order_relaxed) < 4000;
 }
 
+// D2m (21.11.2026): images dropped while holding GPU-written content, and their re-creation.
+// NHL27IMGLOST: a free of a GPU-modified image (content not in guest memory), with the reason.
+// NHL27IMGRECREATE: an image inserted at an address whose GPU content was dropped < 30 s ago.
+// NHL27IMGWIN (5 s): inserts, frees, lost frees by reason, GC frees kept by the D2m fix.
+// KYTY_D2M=0 turns the lines off; KYTY_D2M_GC_KEEP=0 restores dropping such images in the GC.
+namespace D2m {
+thread_local const char* t_reason = "overlap";
+struct ReasonScope {
+	const char* saved;
+	explicit ReasonScope(const char* r) : saved(t_reason) { t_reason = r; }
+	~ReasonScope() { t_reason = saved; }
+};
+static bool Enabled() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_D2M");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+static bool GcKeep() {
+	static const bool on = [] {
+		const char* v = std::getenv("KYTY_D2M_GC_KEEP");
+		return v == nullptr || v[0] != '0';
+	}();
+	return on;
+}
+static int64_t NowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+// Caller holds the texture cache lock.
+struct State {
+	std::unordered_map<uint64_t, int64_t> lost; // address -> time of loss
+	int64_t  window_start = 0;
+	uint64_t inserts = 0, frees = 0, lost_gc = 0, lost_unmap = 0, lost_overlap = 0, kept_gc = 0, recreated = 0;
+	uint32_t lines_this_second = 0;
+	int64_t  second            = 0;
+	uint64_t lines_total       = 0;
+};
+static State      g_state;
+static std::mutex g_mutex; // the D2m blocks may run with or without the cache lock
+static bool TakeLine() {
+	const int64_t now = NowMs();
+	if (now / 1000 != g_state.second) {
+		g_state.second            = now / 1000;
+		g_state.lines_this_second = 0;
+	}
+	return g_state.lines_total < 20000 && g_state.lines_this_second++ < 25 && ++g_state.lines_total;
+}
+static void MaybeWindow() {
+	const int64_t now = NowMs();
+	if (g_state.window_start == 0) {
+		g_state.window_start = now;
+		return;
+	}
+	if (now - g_state.window_start < 5000) {
+		return;
+	}
+	auto& s = g_state;
+	if (s.lost_gc + s.lost_unmap + s.lost_overlap + s.kept_gc + s.recreated != 0 || s.inserts + s.frees > 50) {
+		std::printf("NHL27IMGWIN inserts=%llu frees=%llu lost_gc=%llu lost_unmap=%llu lost_overlap=%llu kept_gc=%llu "
+		            "recreated=%llu tracked_lost=%zu\n",
+		            static_cast<unsigned long long>(s.inserts), static_cast<unsigned long long>(s.frees),
+		            static_cast<unsigned long long>(s.lost_gc), static_cast<unsigned long long>(s.lost_unmap),
+		            static_cast<unsigned long long>(s.lost_overlap), static_cast<unsigned long long>(s.kept_gc),
+		            static_cast<unsigned long long>(s.recreated), s.lost.size());
+	}
+	s.inserts = s.frees = s.lost_gc = s.lost_unmap = s.lost_overlap = s.kept_gc = s.recreated = 0;
+	s.window_start = now;
+	for (auto it = s.lost.begin(); it != s.lost.end();) {
+		it = now - it->second > 30000 ? s.lost.erase(it) : std::next(it);
+	}
+}
+} // namespace D2m
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	BufferCache::PerfCount(BufferCache::PerfEvent::ImageInsert);
+	if (D2m::Enabled()) {
+		const std::lock_guard d2m_lock(D2m::g_mutex);
+		D2m::MaybeWindow();
+		D2m::g_state.inserts++;
+		if (const auto it = D2m::g_state.lost.find(info.data.address); it != D2m::g_state.lost.end()) {
+			D2m::g_state.recreated++;
+			if (D2m::TakeLine()) {
+				std::printf("NHL27IMGRECREATE addr=0x%llx fmt=%s %ux%u since_loss_ms=%lld frame=%llu\n",
+				            static_cast<unsigned long long>(info.data.address), vk::to_string(info.pixel_format).c_str(),
+				            info.extent.width, info.extent.height,
+				            static_cast<long long>(D2m::NowMs() - it->second),
+				            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+			}
+			D2m::g_state.lost.erase(it);
+		}
+	}
 	if (ImageChurnLogLine()) {
 		std::printf("NHL27IMAGE: insert addr=0x%llx size=0x%llx fmt=%s %ux%ux%u levels=%u layers=%u "
 		            "tile=%u samples=%u frame=%llu\n",
@@ -425,7 +569,51 @@ void TextureCache::DeleteImage(ImageId id) {
 		return;
 	}
 	if (image->depth_id) {
-		std::erase(m_slot_images[image->depth_id].stencil_ids, id);
+		if (FixStencilEnabled()) {
+			if (auto* owner = m_slot_images.try_get(image->depth_id)) {
+				std::erase(owner->stencil_ids, id);
+			} else {
+				static std::atomic<uint64_t> count {0};
+				uint64_t                     n = 0;
+				if (FixStencilLogLine(count, n)) {
+					std::printf("NHL27FIXSTENCIL: n=%llu site=delete plane=%u/%u addr=0x%llx size=0x%llx "
+					            "stale_depth=%u/%u frame=%llu\n",
+					            static_cast<unsigned long long>(n), id.index, id.generation,
+					            static_cast<unsigned long long>(image->info.data.address),
+					            static_cast<unsigned long long>(image->info.data.size),
+					            image->depth_id.index, image->depth_id.generation,
+					            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+					std::fflush(stdout);
+				}
+			}
+			if (image->stencil_associated && !image->stencil_ids.empty()) {
+				// P2b: this image was adopted as another depth's stencil plane (AssociateStencil matched its
+				// range) while it still owns stencil planes. The else-if below would leave them behind with a
+				// dead depth_id; free them like the plain depth path does.
+				static std::atomic<uint64_t> count {0};
+				uint64_t                     n = 0;
+				if (FixStencilLogLine(count, n)) {
+					std::printf("NHL27STENCILGAP: n=%llu image=%u/%u addr=0x%llx size=0x%llx "
+					            "depth=%u/%u planes=%zu first=%u/%u frame=%llu\n",
+					            static_cast<unsigned long long>(n), id.index, id.generation,
+					            static_cast<unsigned long long>(image->info.data.address),
+					            static_cast<unsigned long long>(image->info.data.size),
+					            image->depth_id.index, image->depth_id.generation,
+					            image->stencil_ids.size(), image->stencil_ids.front().index,
+					            image->stencil_ids.front().generation,
+					            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+					std::fflush(stdout);
+				}
+				for (const auto association: std::exchange(image->stencil_ids, {})) {
+					if (const auto* plane = m_slot_images.try_get(association);
+					    plane != nullptr && plane->depth_id == id) {
+						FreeImage(association);
+					}
+				}
+			}
+		} else {
+			std::erase(m_slot_images[image->depth_id].stencil_ids, id);
+		}
 	} else if (image->stencil_associated) {
 		// Detach first: deleting each association also unlinks it from its depth owner.
 		for (const auto association: std::exchange(image->stencil_ids, {})) {
@@ -535,12 +723,16 @@ void TextureCache::FreeImage(ImageId id) {
 	GenCount(FrameBreakdown::g_delta.gen_free);  // DeleteImage -> UnregisterImage logs the range
 	auto& image = m_slot_images[id];
 	if (ImageChurnLogLine()) {
-		std::printf("NHL27IMAGE: free addr=0x%llx size=0x%llx fmt=%s %ux%u gpu_modified=%d frame=%llu\n",
+		char callers[128];
+		FormatFreeCallers(callers, sizeof(callers));
+		std::printf("NHL27IMAGE: free addr=0x%llx size=0x%llx fmt=%s %ux%u gpu_modified=%d frame=%llu "
+		            "plane=%d callers=%s\n",
 		            static_cast<unsigned long long>(image.info.data.address),
 		            static_cast<unsigned long long>(image.info.data.size),
 		            vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
 		            image.info.extent.height, image.IsGpuModified() ? 1 : 0,
-		            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+		            static_cast<unsigned long long>(BufferCache::PerfFlipCount()), image.depth_id ? 1 : 0,
+		            callers);
 	}
 	// Diagnostic (not a fix): with KYTY_DBG_TEX_FREE=1, log only frees that look
 	// risky — an image still referenced by a resident heap, or still bound / a
@@ -564,6 +756,29 @@ void TextureCache::FreeImage(ImageId id) {
 			            static_cast<unsigned long long>(tick >= last ? tick - last : 0),
 			            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
 			std::fflush(stdout);
+		}
+	}
+	if (D2m::Enabled()) {
+		const std::lock_guard d2m_lock(D2m::g_mutex);
+		D2m::MaybeWindow();
+		D2m::g_state.frees++;
+		if (image.IsGpuModified() && !image.info.data.Empty()) {
+			const char* reason = D2m::t_reason;
+			(reason[0] == 'g' ? D2m::g_state.lost_gc : reason[0] == 'u' ? D2m::g_state.lost_unmap
+			                                                             : D2m::g_state.lost_overlap)++;
+			if (reason[0] != 'u') {
+				D2m::g_state.lost[image.info.data.address] = D2m::NowMs();
+			}
+			if (D2m::TakeLine()) {
+				std::printf("NHL27IMGLOST reason=%s addr=0x%llx size=0x%llx fmt=%s %ux%u rt=%d storage=%d "
+				            "buffer_mod=%d cpu_dirty=%d tiled=%d frame=%llu\n",
+				            reason, static_cast<unsigned long long>(image.info.data.address),
+				            static_cast<unsigned long long>(image.info.data.size),
+				            vk::to_string(image.info.pixel_format).c_str(), image.info.extent.width,
+				            image.info.extent.height, image.usage.render_target ? 1 : 0, image.usage.storage ? 1 : 0,
+				            image.IsBufferModified() ? 1 : 0, image.IsCpuDirty() ? 1 : 0,
+				            image.info.IsTiled() ? 1 : 0, static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+			}
 		}
 	}
 	if (image.IsGpuModified()) {
@@ -1852,6 +2067,24 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		const auto owner = m_slot_images.try_get(id);
 		if (owner != nullptr && owner->info.data == stencil &&
 		    owner->info.extent == depth.info.extent) {
+			if (StencilStrictEnabled() && id != depth_id &&
+			    ((owner->info.IsDepth() && !owner->depth_id) || !owner->stencil_ids.empty())) {
+				static std::atomic<uint64_t> count {0};
+				uint64_t                     n = 0;
+				if (FixStencilLogLine(count, n)) {
+					std::printf("NHL27STENCILSTRICT: n=%llu skipped=%u/%u fmt=%s planes=%zu depth=%u/%u "
+					            "addr=0x%llx size=0x%llx %ux%u frame=%llu\n",
+					            static_cast<unsigned long long>(n), id.index, id.generation,
+					            vk::to_string(owner->info.pixel_format).c_str(), owner->stencil_ids.size(),
+					            depth_id.index, depth_id.generation,
+					            static_cast<unsigned long long>(stencil.address),
+					            static_cast<unsigned long long>(stencil.size), depth.info.extent.width,
+					            depth.info.extent.height,
+					            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+					std::fflush(stdout);
+				}
+				continue;
+			}
 			association = id;
 		}
 	}
@@ -1879,7 +2112,29 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		plane.UpdateSize();
 		if (record.depth_id != depth_id) {
 			if (record.depth_id) {
-				std::erase(m_slot_images[record.depth_id].stencil_ids, association);
+				if (!FixStencilEnabled()) {
+					std::erase(m_slot_images[record.depth_id].stencil_ids, association);
+				} else if (auto* old_depth = m_slot_images.try_get(record.depth_id)) {
+					std::erase(old_depth->stencil_ids, association);
+				} else {
+					static std::atomic<uint64_t> count {0};
+					uint64_t                     n = 0;
+					if (FixStencilLogLine(count, n)) {
+						std::printf("NHL27FIXSTENCIL: n=%llu site=associate plane=%u/%u addr=0x%llx "
+						            "size=0x%llx stale_depth=%u/%u new_depth=%u/%u depth_addr=0x%llx "
+						            "%ux%u frame=%llu\n",
+						            static_cast<unsigned long long>(n), association.index,
+						            association.generation,
+						            static_cast<unsigned long long>(record.info.data.address),
+						            static_cast<unsigned long long>(record.info.data.size),
+						            record.depth_id.index, record.depth_id.generation, depth_id.index,
+						            depth_id.generation,
+						            static_cast<unsigned long long>(depth.info.data.address),
+						            depth.info.extent.width, depth.info.extent.height,
+						            static_cast<unsigned long long>(BufferCache::PerfFlipCount()));
+						std::fflush(stdout);
+					}
+				}
 			}
 			depth.stencil_ids.push_back(association);
 		}
@@ -2324,6 +2579,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
 		}
+		metadata->second.owner = id; // M1 (Faceoff v0.40 4fa0efd7): owner for GetMetaInfo/MetaCovered
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2847,6 +3103,53 @@ bool TextureCache::ClearMeta(uint64_t address) {
 	return true;
 }
 
+// M1 (port of Faceoff v0.40.0 4fa0efd7): metadata clears only for proven whole-surface fills.
+bool TextureCache::GetMetaInfo(uint64_t address, uint64_t* size, uint32_t* layers, bool* owner_alive) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end()) {
+		return false;
+	}
+	const auto* owner = m_slot_images.try_get(found->second.owner);
+	*owner_alive      = owner != nullptr && owner->registered;
+	*size             = owner != nullptr ? owner->info.metadata.range.size : 0;
+	*layers           = owner != nullptr ? owner->info.resources.layers : 0;
+	return true;
+}
+
+static bool MetaCoverRule() {
+	static const bool cover = [] {
+		const char* strict = std::getenv("KYTY_META_CLEAR_STRICT");
+		const char* value  = std::getenv("KYTY_META_CLEAR_COVER");
+		return (strict == nullptr || strict[0] != '0') && (value == nullptr || value[0] != '0');
+	}();
+	return cover;
+}
+
+bool TextureCache::MetaCovered(uint64_t address, uint64_t bytes) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end()) {
+		return false;
+	}
+	const auto* owner = m_slot_images.try_get(found->second.owner);
+	if (owner == nullptr || !owner->registered) {
+		return false;
+	}
+	return bytes >= owner->info.metadata.range.size / std::max<uint64_t>(owner->info.resources.layers, 1);
+}
+
+bool TextureCache::ClearMetaCovered(uint64_t address, uint64_t bytes) {
+	if (MetaCoverRule() && !MetaCovered(address, bytes)) {
+		return false;
+	}
+	return ClearMeta(address);
+}
+
+void BufferCache::ClearFillMeta(uint64_t vaddr, uint64_t size) {
+	(void)m_texture_cache.ClearMetaCovered(vaddr, size);
+}
+
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);
@@ -2881,6 +3184,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
+		const D2m::ReasonScope d2m_reason("unmap");
 		FreeImage(id);
 	}
 }
@@ -2948,8 +3252,20 @@ void TextureCache::RunGarbageCollector() {
 					TouchImage(*owner);
 					continue;
 				}
+				// D2m fix: GPU-written content that could not be saved to guest memory (buffer-modified
+				// or CPU-dirty) was dropped here; the image came back later from stale guest memory.
+				// Keep it (critical pressure excepted).
+				if (!safe && D2m::GcKeep() && !aggressive) {
+					{
+						const std::lock_guard d2m_lock(D2m::g_mutex);
+						D2m::g_state.kept_gc++;
+					}
+					TouchImage(*owner);
+					continue;
+				}
 			}
 			BufferCache::PerfCount(BufferCache::PerfEvent::ImageGcFree);
+			const D2m::ReasonScope d2m_reason("gc");
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {

@@ -6,6 +6,7 @@
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/d2jDiag.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/frameBreakdown.h"
@@ -1426,6 +1427,8 @@ KYTY_CP_OP_PARSER(CpOpCondExec) {
 	EXIT_NOT_IMPLEMENTED(payload_dw + exec_count >= dw);
 
 	if (cp.ReadDecisionValue<uint32_t>(reinterpret_cast<const volatile void*>(addr)) == 0) {
+		// D2j: the skipped span (condition address in cs, dwords in groups x).
+		D2jNoteDispatch(D2jKind::CpCondExec, D2jOutcome::CondSkip, addr, 0, exec_count, 0, 0, 0, false, 0, -2);
 		return payload_dw + exec_count;
 	}
 

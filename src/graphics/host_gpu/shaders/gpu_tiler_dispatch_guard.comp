@@ -4,9 +4,27 @@
 // Copies one indirect dispatch's group counts, zeroing all three when any exceeds the device
 // limit or their product exceeds max_groups: such counts never finish (or run for seconds) and the
 // driver resets the device.
+// Diagnostics (D1, 14.11.2026): the trip record also keeps the counts and shader hash of the last
+// zeroed dispatch, and the largest dispatch let through (with at least big_groups groups) since the
+// CPU last reset max_groups.
 layout(local_size_x=1) in;
 layout(buffer_reference, std430, buffer_reference_align=4) buffer Words { uint words[]; };
-layout(buffer_reference, std430, buffer_reference_align=8) buffer Trips { uint count; uint pad; uint64_t addresses[16]; };
+layout(buffer_reference, std430, buffer_reference_align=8) buffer Trips {
+ uint count;
+ uint pad;
+ uint64_t addresses[16];
+ uint bad_x;
+ uint bad_y;
+ uint bad_z;
+ uint big_count;
+ uint64_t bad_hash;
+ uint max_groups;
+ uint max_x;
+ uint max_y;
+ uint max_z;
+ uint64_t max_hash;
+ uint64_t max_address;
+};
 layout(push_constant, std430) uniform Params {
  uint64_t source;
  uint64_t destination;
@@ -16,6 +34,9 @@ layout(push_constant, std430) uniform Params {
  uint max_y;
  uint max_z;
  uint max_groups;
+ uint64_t shader_hash;
+ uint big_groups;
+ uint reserved;
 } p;
 void main() {
  Words src = Words(p.source);
@@ -23,12 +44,27 @@ void main() {
  uint x = src.words[0];
  uint y = src.words[1];
  uint z = src.words[2];
- bool bad = x > p.max_x || y > p.max_y || z > p.max_z ||
-            uint64_t(x) * uint64_t(y) * uint64_t(z) > uint64_t(p.max_groups);
+ uint64_t groups = uint64_t(x) * uint64_t(y) * uint64_t(z);
+ bool bad = x > p.max_x || y > p.max_y || z > p.max_z || groups > uint64_t(p.max_groups);
+ Trips trips = Trips(p.trips);
  if (bad) {
-  Trips trips = Trips(p.trips);
   uint index = atomicAdd(trips.count, 1u);
   trips.addresses[index % 16u] = p.guest_address;
+  trips.bad_x = x;
+  trips.bad_y = y;
+  trips.bad_z = z;
+  trips.bad_hash = p.shader_hash;
+ } else if (groups >= uint64_t(p.big_groups)) {
+  uint g = uint(min(groups, uint64_t(0xffffffffu)));
+  atomicAdd(trips.big_count, 1u);
+  uint previous = atomicMax(trips.max_groups, g);
+  if (g > previous) {
+   trips.max_x = x;
+   trips.max_y = y;
+   trips.max_z = z;
+   trips.max_hash = p.shader_hash;
+   trips.max_address = p.guest_address;
+  }
  }
  dst.words[0] = bad ? 0u : x;
  dst.words[1] = bad ? 0u : y;

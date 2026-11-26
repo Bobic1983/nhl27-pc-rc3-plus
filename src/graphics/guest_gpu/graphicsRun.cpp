@@ -2,6 +2,8 @@
 #include "graphics/host_gpu/pageWriteSeq.h"
 #include "common/eventTrace.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/d2iDiag.h"
+#include "graphics/guest_gpu/d2jDiag.h"
 #include "graphics/host_gpu/renderer/bindEpoch.h"
 
 #include "common/assert.h"
@@ -255,6 +257,7 @@ void GuestGpu::ProcessCommands() {
 
 void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
+	const Common::HitchWhy::Span hitch_hop(Common::HitchWhy::Kind::Hop); // D2d
 	if (IsGpuThread()) {
 		command();
 		return;
@@ -278,6 +281,7 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 
 void GuestGpu::SendUrgentCommandSync(Common::UniqueFunction<void>&& command) {
 	EXIT_IF(!command);
+	const Common::HitchWhy::Span hitch_hop(Common::HitchWhy::Kind::Hop); // D2d
 	if (!m_pipelined || IsGpuThread() || g_cp_thread) {
 		SendCommandSync(std::move(command));
 		return;
@@ -294,6 +298,21 @@ void GuestGpu::SendUrgentCommandSync(Common::UniqueFunction<void>&& command) {
 	// A busy execution thread runs the command before its next operation; an idle one waits for
 	// operations, so queue one that runs it too.
 	SendCommand([this] { RunUrgentCommands(); });
+	// M1b (25.11.2026): that operation reaches the execution thread through the command processor.
+	// When the command processor is blocked (M1 session: 26 freezes of 0.3-2.2 s, game thread in a
+	// write fault waiting here, execution thread idle, GPU at 0 %), it never arrives. So also wake
+	// the idle execution thread directly; it then runs the urgent commands itself.
+	// KYTY_URGENT_WAKE=0 turns this off.
+	static const bool urgent_wake = [] {
+		const char* value = std::getenv("KYTY_URGENT_WAKE");
+		const bool  on    = value == nullptr || value[0] != '0';
+		std::printf("NHL27URGENTWAKE: on=%d\n", on ? 1 : 0);
+		std::fflush(stdout);
+		return on;
+	}();
+	if (urgent_wake) {
+		(m_resolving ? m_resolved : m_operations).WakeConsumer();
+	}
 	done.acquire();
 }
 
@@ -301,6 +320,7 @@ void GuestGpu::RunUrgentCommands() {
 	if (m_urgent_pending.load(std::memory_order_acquire) == 0) {
 		return;
 	}
+	const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Cause::Urgent); // D2d
 	m_renderer.GetRenderExecutor().InvalidateRenderTargetMemo();
 	// Unmaps free memory that copies of executed draws may still read.
 	if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
@@ -881,12 +901,34 @@ void GuestGpu::ExecutionThread() {
 	StageStats::t_role = StageStats::Role::Execution;
 	g_gpu_thread    = true;
 	g_execution_gpu = this;
+	Common::HitchWhy::SetRole(Common::HitchWhy::Role::Draw); // D2d
+	D2iStartStallWatch(); // D2i: watches this thread for operations stuck 0.7 s or longer
 	RegionManager::MarkGpuOrderedThread();
 	// Waking the command processor costs a fence: publish every operation, but only look for a
 	// waiter now and then and before sleeping.
 	constexpr uint32_t NotifyInterval = 16;
 	uint32_t           unnotified     = 0;
 	auto&              operations     = m_resolving ? m_resolved : m_operations;
+	// M1b: an idle wait that SendUrgentCommandSync ends directly runs the urgent commands, then waits
+	// again. NHL27URGENTWAKE counts the wakes that found commands (at powers of 2).
+	uint64_t           urgent_wakes   = 0;
+	const auto         pop_waiting    = [&]() {
+		for (;;) {
+			bool woken     = false;
+			auto popped    = operations.PopOrWake(&woken);
+			if (!woken) {
+				return popped;
+			}
+			if (m_urgent_pending.load(std::memory_order_acquire) != 0) {
+				RunUrgentCommands();
+				if ((++urgent_wakes & (urgent_wakes - 1)) == 0) {
+					std::printf("NHL27URGENTWAKE: %llu idle wake(s) ran urgent commands directly\n",
+					            static_cast<unsigned long long>(urgent_wakes));
+					std::fflush(stdout);
+				}
+			}
+		}
+	};
 	for (;;) {
 		if (m_urgent_pending.load(std::memory_order_relaxed) != 0) {
 			RunUrgentCommands();
@@ -899,12 +941,16 @@ void GuestGpu::ExecutionThread() {
 			if (StageStats::Enabled()) {
 				const auto start = std::chrono::steady_clock::now();
 				const auto cause = StageStats::ExecIdleCause();
-				operation        = operations.Pop();
+				{
+					const Common::HitchWhy::IdleScope hitch_idle(Common::HitchWhy::Role::Draw); // D2d
+					operation = pop_waiting();
+				}
 				StageStats::Add(StageStats::ExecIdle, start);
 				StageStats::Add(cause, start);
 				PrintStageStats();
 			} else {
-				operation = operations.Pop();
+				const Common::HitchWhy::IdleScope hitch_idle(Common::HitchWhy::Role::Draw); // D2d
+				operation = pop_waiting();
 			}
 			Common::EventTrace::Record(Common::EventTrace::EXEC_WAIT_END);
 			if (!operation) {
@@ -957,6 +1003,10 @@ void GuestGpu::ExecutionThread() {
 			operation->draw_slot = nullptr;
 		}
 		PageWriteSeq::SetOperation(operation->sequence);
+		// D2i diagnostics: guest queue and sequence of this operation (args history), and its start
+		// time for the stall watchdog (d2iStallWatch.cpp).
+		D2iSetOperation(operation->processor->QueueEventId(), operation->sequence, op_kind);
+		const D2iOperationScope d2i_scope;
 		const auto long_resolved = long_ops ? Common::EventTrace::NowNs() : int64_t {0};
 		if (StageStats::Enabled()) {
 			const auto kind  = static_cast<size_t>(operation->kind) & 7u;
@@ -1009,6 +1059,7 @@ void GuestGpu::ResolveThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuResolve");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::Resolve);
 	StageStats::t_role = StageStats::Role::Resolve;
+	Common::HitchWhy::SetRole(Common::HitchWhy::Role::Resolve); // D2d
 	auto& executor = m_renderer.GetRenderExecutor();
 	for (;;) {
 		auto operation = m_operations.TryPop();
@@ -1137,6 +1188,7 @@ void GuestGpu::QueueDrawResolution(GpuOperation& operation) {
 void GuestGpu::DrawResolveThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuResolveDraw");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::DrawResolve);
+	Common::HitchWhy::SetRole(Common::HitchWhy::Role::Resolve); // D2d
 	auto& executor = m_renderer.GetRenderExecutor();
 	for (;;) {
 		auto job = m_draw_jobs.Pop();
@@ -1155,6 +1207,7 @@ void GuestGpu::DrawResolveThread() {
 void GuestGpu::DispatchResolveThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuResolveDispatch");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::DispatchResolve);
+	Common::HitchWhy::SetRole(Common::HitchWhy::Role::Resolve); // D2d
 	auto& executor = m_renderer.GetRenderExecutor();
 	for (;;) {
 		auto job = m_dispatch_jobs.Pop();
@@ -2035,6 +2088,7 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	g_gpu_thread = !gpu->m_pipelined;
 	g_cp_thread  = gpu->m_pipelined;
+	Common::HitchWhy::SetRole(gpu->m_pipelined ? Common::HitchWhy::Role::Cp : Common::HitchWhy::Role::Draw); // D2d
 	RegionManager::MarkGpuOrderedThread();
 	g_gpu_state  = gpu;
 	if (gpu->m_pipelined) {
@@ -2136,9 +2190,12 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				Common::EventTrace::Record(Common::EventTrace::GPU_WAIT_END,
 				                           gpu->m_commands.size() + gpu->m_submission_count);
-				FrameBreakdown::AddIdleGap(static_cast<uint64_t>(
+				const auto idle_ns = static_cast<uint64_t>(
 				    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - idle_start)
-				        .count()));
+				        .count());
+				FrameBreakdown::AddIdleGap(idle_ns);
+				Common::HitchWhy::AddIdle(gpu->m_pipelined ? Common::HitchWhy::Role::Cp : Common::HitchWhy::Role::Draw,
+				                          idle_ns); // D2d
 				Common::Timeline::Mark("gpu-wake");
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
@@ -2795,6 +2852,13 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if ((packet_header & 1u) != 0 && ShouldSkipPredicatedPackets()) {
 			auto packet_dw = KYTY_PM4_LEN(packet_header);
 			EXIT_NOT_IMPLEMENTED(packet_dw == 0 || packet_dw > remaining_dw);
+			if (opcode == Pm4::IT_DISPATCH_DIRECT || opcode == Pm4::IT_DISPATCH_INDIRECT) {
+				// D2j: a dispatch packet the predication dropped (queue -2: command processor side; the
+				// shader is not read here, GetShCtx() would mark state dirty).
+				D2jNoteDispatch(D2jKind::CpDispatch, D2jOutcome::PredSkip, 0, 0,
+				                opcode == Pm4::IT_DISPATCH_DIRECT ? packet[1] : 0, opcode == Pm4::IT_DISPATCH_DIRECT ? packet[2] : 0,
+				                opcode == Pm4::IT_DISPATCH_DIRECT ? packet[3] : 0, 0, false, 0, -2);
+			}
 			static std::atomic<uint32_t> skip_log_count {0};
 			if (skip_log_count.fetch_add(1) < 2048) {
 				LOGF("\t predicated skip: op=0x%02" PRIx32 ", r=0x%02" PRIx32 ", len=%" PRIu32
@@ -3497,7 +3561,9 @@ void CommandProcessor::ExecuteDispatchIndirect(const GpuOperation& operation) {
 	if ((dispatch.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// The arguments are read when the dispatch executes: earlier GPU work may produce them.
 		const auto* args = reinterpret_cast<const vk::DispatchIndirectCommand*>(dispatch.args_addr);
+		g_d2j_cpu_args   = true;
 		ExecuteDispatchDirect(operation, args->x, args->y, args->z, dispatch.mode);
+		g_d2j_cpu_args = false;
 		return;
 	}
 	m_renderer.GetRenderExecutor().DispatchIndirect(operation.submit_id, CurrentBuffer(),
