@@ -3036,6 +3036,58 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	}
 }
 
+void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size) {
+	// K1, port of MatusRiedl 44be19d5 (upstream KytyPS5 PR 2225): InvalidateMemoryFromGPU reaches
+	// only an image based at the address, so a CP copy or fill into the middle of an image left its
+	// texels untouched and later samples read the old contents (suspected: broken player cards
+	// that heal later). KYTY_CP_COPY_OVERLAP=0 keeps the old base-address rule.
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_CP_COPY_OVERLAP");
+		const bool  r     = value == nullptr || value[0] != '0';
+		std::printf("NHL27CPOVERLAP: on=%d\n", r ? 1 : 0);
+		std::fflush(stdout);
+		return r;
+	}();
+	if (!on) {
+		InvalidateMemoryFromGPU(address, size);
+		return;
+	}
+	if (!GuestRange {address, size}.Valid()) {
+		return;
+	}
+	static std::atomic<uint32_t> lines {0};
+	std::scoped_lock             lock {m_lock};
+	for (const auto id: FindImagesInRegion(address, size, false)) {
+		auto* owner = m_slot_images.try_get(id);
+		if (owner == nullptr) {
+			continue;
+		}
+		auto&       image    = *owner;
+		const auto& data     = image.info.data;
+		const bool  readable = !image.depth_id && CanDownload(image);
+		if (!readable && data.address != address) {
+			continue;
+		}
+		const bool covered   = address <= data.address && data.End() <= address + size;
+		const bool published = readable && !covered && image.SafeToDownload() && BcAlias::Publish(*this, image);
+		// Only the cases the old rule missed: images not based at the write address.
+		if (data.address != address && lines.load(std::memory_order_relaxed) < 64) {
+			lines.fetch_add(1, std::memory_order_relaxed);
+			std::printf("NHL27CPOVERLAP: write=0x%llx+0x%llx image=0x%llx+0x%llx %ux%u gpu=%d %s\n",
+			            static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+			            static_cast<unsigned long long>(data.address), static_cast<unsigned long long>(data.size),
+			            image.info.extent.width, image.info.extent.height, image.IsGpuModified() ? 1 : 0,
+			            published ? "publish" : (covered ? "covered" : "reupload"));
+			std::fflush(stdout);
+		}
+		if (published) {
+			continue;
+		}
+		image.ClearGpuModified();
+		image.MarkBufferModified();
+	}
+}
+
 bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size) {
 	if (!GuestRange {address, size}.Valid()) {
 		return false;
