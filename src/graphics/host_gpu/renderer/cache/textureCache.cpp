@@ -2889,11 +2889,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	}
 }
 
-bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size) {
-	const auto selected = m_texture_cache.FindImageFromRange(vaddr, size);
-	if (!selected) {
-		return false;
-	}
+bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, ImageId selected) {
 	buffer.last_write_tick = m_scheduler.CurrentTick();
 
 	std::scoped_lock lock {m_texture_cache.m_lock};
@@ -3055,7 +3051,8 @@ void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size) {
 	if (!GuestRange {address, size}.Valid()) {
 		return;
 	}
-	static std::atomic<uint32_t> lines {0};
+	// Log each image once (up to 512 images), so later scenes (player cards) still show up.
+	static std::vector<uint64_t> logged;
 	std::scoped_lock             lock {m_lock};
 	for (const auto id: FindImagesInRegion(address, size, false)) {
 		auto* owner = m_slot_images.try_get(id);
@@ -3071,8 +3068,9 @@ void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size) {
 		const bool covered   = address <= data.address && data.End() <= address + size;
 		const bool published = readable && !covered && image.SafeToDownload() && BcAlias::Publish(*this, image);
 		// Only the cases the old rule missed: images not based at the write address.
-		if (data.address != address && lines.load(std::memory_order_relaxed) < 64) {
-			lines.fetch_add(1, std::memory_order_relaxed);
+		if (data.address != address && logged.size() < 512 &&
+		    std::find(logged.begin(), logged.end(), data.address) == logged.end()) {
+			logged.push_back(data.address);
 			std::printf("NHL27CPOVERLAP: write=0x%llx+0x%llx image=0x%llx+0x%llx %ux%u gpu=%d %s\n",
 			            static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
 			            static_cast<unsigned long long>(data.address), static_cast<unsigned long long>(data.size),
