@@ -172,7 +172,30 @@ static void ToggleDesktopFullscreen() {
 	const bool fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0u;
 	if (!SDL_SetWindowFullscreen(g_window->window, !fullscreen)) {
 		LOGF("Toggle fullscreen failed: %s\n", SDL_GetError());
+		return;
 	}
+	(void)SDL_SyncWindow(g_window->window);
+	int width  = 0;
+	int height = 0;
+	if (fullscreen) {
+		// Leaving fullscreen restores the window at the configured size, which is the whole
+		// screen when it matches the display (3840x2160 on a 4K monitor): the window then looks
+		// like fullscreen with the title bar off screen. Open it at 2/3 of the display, centered.
+		const SDL_DisplayID display = SDL_GetDisplayForWindow(g_window->window);
+		SDL_Rect            usable {};
+		if (display != 0 && SDL_GetDisplayUsableBounds(display, &usable) && usable.w > 0 && usable.h > 0) {
+			width  = usable.w * 2 / 3;
+			height = usable.h * 2 / 3;
+			(void)SDL_SetWindowSize(g_window->window, width, height);
+			(void)SDL_SetWindowPosition(g_window->window,
+			                            static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display)),
+			                            static_cast<int>(SDL_WINDOWPOS_CENTERED_DISPLAY(display)));
+			(void)SDL_SyncWindow(g_window->window);
+		}
+	}
+	(void)SDL_GetWindowSize(g_window->window, &width, &height);
+	std::printf("NHL27WINDOW: fullscreen=%d size=%dx%d\n", fullscreen ? 0 : 1, width, height);
+	std::fflush(stdout);
 }
 
 static void GameEventKeyboard(const EventKeyboard& key) {
