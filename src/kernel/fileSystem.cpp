@@ -16,6 +16,7 @@
 #include "libs/gameTrace.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/nhl27SaveTrace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -573,10 +574,13 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 	if (GameTrace::Enabled() && path != nullptr) {
 		GameTrace::Line("open %s flags=%x -> %d", path, static_cast<unsigned>(flags), r);
 	}
+	if (Nhl27SaveTrace::Enabled() && Nhl27SaveTrace::IsSavePath(path)) {
+		NHL27SAVE_LINE("open %s flags=%x -> %d", path, static_cast<unsigned>(flags), r);
+	}
 	return r;
 }
 
-int KYTY_SYSV_ABI KernelClose(int d) {
+static int KernelCloseImpl(int d) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
@@ -699,7 +703,7 @@ static int64_t KernelReadImpl(int d, void* buf, size_t nbytes) {
 	return bytes_read;
 }
 
-int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
+static int64_t KernelWriteImpl(int d, const void* buf, size_t nbytes) {
 	PRINT_NAME();
 
 	if (buf == nullptr) {
@@ -937,7 +941,40 @@ static std::string TraceFilePath(int d) {
 	return file != nullptr ? Common::PathToString(file->real_name) : std::string("<bad-fd>");
 }
 
+// NHL debugging (probe S1): guest name of a savedata descriptor, or nullptr.
+static const char* Nhl27SaveName(int d) {
+	if (!Nhl27SaveTrace::Enabled() || d < DESCRIPTOR_MIN) {
+		return nullptr;
+	}
+	const auto* file = g_files->GetFile(d);
+	return (file != nullptr && Nhl27SaveTrace::IsSavePath(file->name)) ? file->name.c_str() : nullptr;
+}
+
+static void Nhl27SaveRead(const char* api, int d, const void* buf, size_t nbytes, int64_t offset,
+                          int64_t r) {
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		// Small reads (INDEX, headers) with content; large ones (DATA) with size only.
+		const size_t shown = (r > 0 && nbytes <= 512) ? static_cast<size_t>(r) : 0;
+		Nhl27SaveTrace::LineHex(buf, shown, "%s %s off=%lld size=%llu -> %lld", api, name,
+		                        static_cast<long long>(offset), static_cast<unsigned long long>(nbytes),
+		                        static_cast<long long>(r));
+	}
+}
+
 int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
+	if (Nhl27SaveName(d) != nullptr) {
+		int64_t pos = -1;
+		if (auto* file = g_files->GetFile(d);
+		    file != nullptr && file->opened && !file->directory && file->special == SpecialFile::None) {
+			Common::LockGuard lock(file->mutex);
+			if (!file->f.IsInvalid()) {
+				pos = static_cast<int64_t>(file->f.Tell());
+			}
+		}
+		const int64_t r   = KernelReadImpl(d, buf, nbytes);
+		Nhl27SaveRead("read", d, buf, nbytes, pos, r);
+		return r;
+	}
 	if (!GameTrace::Enabled()) {
 		return KernelReadImpl(d, buf, nbytes);
 	}
@@ -948,6 +985,11 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 }
 
 int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
+	if (Nhl27SaveName(d) != nullptr) {
+		const int64_t r = KernelPreadImpl(d, buf, nbytes, offset);
+		Nhl27SaveRead("pread", d, buf, nbytes, offset, r);
+		return r;
+	}
 	if (!GameTrace::Enabled()) {
 		return KernelPreadImpl(d, buf, nbytes, offset);
 	}
@@ -958,6 +1000,15 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 }
 
 int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {
+	if (Nhl27SaveName(d) != nullptr) {
+		uint64_t total = 0;
+		for (int i = 0; iov != nullptr && i < iovcnt && i < 1024; i++) {
+			total += iov[i].iov_len;
+		}
+		const int64_t r = KernelPreadvImpl(d, iov, iovcnt, offset);
+		Nhl27SaveRead("preadv", d, nullptr, total, offset, r);
+		return r;
+	}
 	if (!GameTrace::Enabled()) {
 		return KernelPreadvImpl(d, iov, iovcnt, offset);
 	}
@@ -971,7 +1022,7 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 	return r;
 }
 
-int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_t offset) {
+static int64_t KernelPwriteImpl(int d, const void* buf, size_t nbytes, int64_t offset) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
@@ -1095,6 +1146,18 @@ static int64_t Writev(int d, const KernelIovec* iov, int iovcnt, std::optional<i
 	return bytes_written;
 }
 
+// NHL debugging (probe S1): bytes of an iovec list, for the trace hex dump (small writes only).
+static std::vector<uint8_t> Nhl27SaveGather(const KernelIovec* iov, int iovcnt) {
+	std::vector<uint8_t> bytes;
+	for (int i = 0; iov != nullptr && i < iovcnt && i < 64 && bytes.size() < 512; i++) {
+		const auto* b = static_cast<const uint8_t*>(iov[i].iov_base);
+		if (b != nullptr) {
+			bytes.insert(bytes.end(), b, b + std::min<size_t>(iov[i].iov_len, 512));
+		}
+	}
+	return bytes;
+}
+
 // NHL debugging: bounded trace of savedata writev/truncate, to see how NHL 27 writes its INDEX file.
 static void TraceSaveDataFileOp(const char* op, const std::string& name, int64_t value) {
 	static std::atomic_int g_count {0};
@@ -1112,15 +1175,31 @@ int64_t KYTY_SYSV_ABI KernelWritev(int d, const KernelIovec* iov, int iovcnt) {
 			TraceSaveDataFileOp("writev", file->name, bytes_written); // NHL debugging
 		}
 	}
+	if (Nhl27SaveTrace::Enabled()) {
+		if (const auto* file = g_files->GetFile(d); file != nullptr && Nhl27SaveTrace::IsSavePath(file->name)) {
+			const auto bytes = Nhl27SaveGather(iov, iovcnt);
+			Nhl27SaveTrace::LineHex(bytes.data(), bytes.size(), "writev %s iovcnt=%d -> %lld",
+			                        file->name.c_str(), iovcnt, static_cast<long long>(bytes_written));
+		}
+	}
 	return bytes_written;
 }
 
 int64_t KYTY_SYSV_ABI KernelPwritev(int d, const KernelIovec* iov, int iovcnt, int64_t offset) {
 	PRINT_NAME();
-	return Writev(d, iov, iovcnt, offset);
+	const int64_t r = Writev(d, iov, iovcnt, offset);
+	if (Nhl27SaveTrace::Enabled()) {
+		if (const auto* file = g_files->GetFile(d); file != nullptr && Nhl27SaveTrace::IsSavePath(file->name)) {
+			const auto bytes = Nhl27SaveGather(iov, iovcnt);
+			Nhl27SaveTrace::LineHex(bytes.data(), bytes.size(), "pwritev %s off=%lld iovcnt=%d -> %lld",
+			                        file->name.c_str(), static_cast<long long>(offset), iovcnt,
+			                        static_cast<long long>(r));
+		}
+	}
+	return r;
 }
 
-int64_t KYTY_SYSV_ABI KernelLseek(int d, int64_t offset, int whence) {
+static int64_t KernelLseekImpl(int d, int64_t offset, int whence) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
@@ -1236,10 +1315,15 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 	if (GameTrace::Enabled() && path != nullptr) {
 		GameTrace::Line("stat %s -> %d", path, r);
 	}
+	if (Nhl27SaveTrace::Enabled() && Nhl27SaveTrace::IsSavePath(path)) {
+		NHL27SAVE_LINE("stat %s -> %d mode=%o size=%lld", path, r,
+		               (r == 0 && sb != nullptr) ? static_cast<unsigned>(sb->st_mode) : 0u,
+		               (r == 0 && sb != nullptr) ? static_cast<long long>(sb->st_size) : -1LL);
+	}
 	return r;
 }
 
-int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
+static int KernelFstatImpl(int d, FileStat* sb) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
@@ -1303,7 +1387,7 @@ int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
+static int KernelTruncateImpl(const char* path, int64_t length) {
 	PRINT_NAME();
 	if (path == nullptr) {
 		return KERNEL_ERROR_EFAULT;
@@ -1365,7 +1449,7 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelFtruncate(int d, int64_t length) {
+static int KernelFtruncateImpl(int d, int64_t length) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
@@ -1406,7 +1490,7 @@ int KYTY_SYSV_ABI KernelFtruncate(int d, int64_t length) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelFsync(int d) {
+static int KernelFsyncImpl(int d) {
 	PRINT_NAME();
 
 	if (d < DESCRIPTOR_MIN) {
@@ -1427,7 +1511,7 @@ int KYTY_SYSV_ABI KernelFsync(int d) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelUnlink(const char* path) {
+static int KernelUnlinkImpl(const char* path) {
 	PRINT_NAME();
 
 	if (path == nullptr) {
@@ -1464,7 +1548,7 @@ int KYTY_SYSV_ABI KernelUnlink(const char* path) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
+static int KernelRenameImpl(const char* from, const char* to) {
 	PRINT_NAME();
 
 	if (from == nullptr || to == nullptr) {
@@ -1498,7 +1582,7 @@ int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelGetdirentries(int fd, char* buf, int nbytes, int64_t* basep) {
+static int KernelGetdirentriesImpl(int fd, char* buf, int nbytes, int64_t* basep) {
 	PRINT_NAME();
 
 	if (fd < DESCRIPTOR_MIN) {
@@ -1537,13 +1621,7 @@ int KYTY_SYSV_ABI KernelGetdirentries(int fd, char* buf, int nbytes, int64_t* ba
 	    ReadDirectory(file, buf, AlignDown(static_cast<uint64_t>(nbytes), DIR_BLOCK_SIZE)));
 }
 
-int KYTY_SYSV_ABI KernelGetdents(int fd, char* buf, int nbytes) {
-	PRINT_NAME();
-
-	return KernelGetdirentries(fd, buf, nbytes, nullptr);
-}
-
-int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
+static int KernelMkdirImpl(const char* path, uint16_t mode) {
 	PRINT_NAME();
 
 	if (path == nullptr) {
@@ -1581,7 +1659,7 @@ int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI KernelRmdir(const char* path) {
+static int KernelRmdirImpl(const char* path) {
 	PRINT_NAME();
 
 	if (path == nullptr) {
@@ -1632,6 +1710,128 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 	}
 
 	return KERNEL_ERROR_ENOENT;
+}
+
+// ---- NHL debugging (probe S1): traced entry points. Each calls the unchanged implementation and,
+// for /savedata paths only, logs arguments, result and guest callers. ----------------------------
+
+int KYTY_SYSV_ABI KernelClose(int d) {
+	const char*       name = Nhl27SaveName(d);
+	const std::string saved = name != nullptr ? std::string(name) : std::string();
+	const int         r     = KernelCloseImpl(d);
+	if (name != nullptr) {
+		NHL27SAVE_LINE("close %s -> %d", saved.c_str(), r);
+	}
+	return r;
+}
+
+int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
+	const int64_t r = KernelWriteImpl(d, buf, nbytes);
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		Nhl27SaveTrace::LineHex(buf, nbytes, "write %s size=%llu -> %lld", name,
+		                        static_cast<unsigned long long>(nbytes), static_cast<long long>(r));
+	}
+	return r;
+}
+
+int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_t offset) {
+	const int64_t r = KernelPwriteImpl(d, buf, nbytes, offset);
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		Nhl27SaveTrace::LineHex(buf, nbytes, "pwrite %s off=%lld size=%llu -> %lld", name,
+		                        static_cast<long long>(offset), static_cast<unsigned long long>(nbytes),
+		                        static_cast<long long>(r));
+	}
+	return r;
+}
+
+int64_t KYTY_SYSV_ABI KernelLseek(int d, int64_t offset, int whence) {
+	const int64_t r = KernelLseekImpl(d, offset, whence);
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		NHL27SAVE_LINE("lseek %s off=%lld whence=%d -> %lld", name, static_cast<long long>(offset),
+		               whence, static_cast<long long>(r));
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelFstat(int d, FileStat* sb) {
+	const int r = KernelFstatImpl(d, sb);
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		NHL27SAVE_LINE("fstat %s -> %d mode=%o size=%lld", name, r,
+		               (r == 0 && sb != nullptr) ? static_cast<unsigned>(sb->st_mode) : 0u,
+		               (r == 0 && sb != nullptr) ? static_cast<long long>(sb->st_size) : -1LL);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
+	const int r = KernelTruncateImpl(path, length);
+	if (Nhl27SaveTrace::Enabled() && Nhl27SaveTrace::IsSavePath(path)) {
+		NHL27SAVE_LINE("truncate %s len=%lld -> %d", path, static_cast<long long>(length), r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelFtruncate(int d, int64_t length) {
+	const int r = KernelFtruncateImpl(d, length);
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		NHL27SAVE_LINE("ftruncate %s len=%lld -> %d", name, static_cast<long long>(length), r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelFsync(int d) {
+	const int r = KernelFsyncImpl(d);
+	if (const char* name = Nhl27SaveName(d); name != nullptr) {
+		NHL27SAVE_LINE("fsync %s -> %d", name, r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelUnlink(const char* path) {
+	const int r = KernelUnlinkImpl(path);
+	if (Nhl27SaveTrace::Enabled() && Nhl27SaveTrace::IsSavePath(path)) {
+		NHL27SAVE_LINE("unlink %s -> %d", path, r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelRename(const char* from, const char* to) {
+	const int r = KernelRenameImpl(from, to);
+	if (Nhl27SaveTrace::Enabled() && (Nhl27SaveTrace::IsSavePath(from) || Nhl27SaveTrace::IsSavePath(to))) {
+		NHL27SAVE_LINE("rename %s -> %s -> %d", from != nullptr ? from : "<null>",
+		               to != nullptr ? to : "<null>", r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelGetdirentries(int fd, char* buf, int nbytes, int64_t* basep) {
+	const int r = KernelGetdirentriesImpl(fd, buf, nbytes, basep);
+	if (const char* name = Nhl27SaveName(fd); name != nullptr) {
+		NHL27SAVE_LINE("getdirentries %s size=%d -> %d", name, nbytes, r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelGetdents(int fd, char* buf, int nbytes) {
+	PRINT_NAME();
+
+	return KernelGetdirentries(fd, buf, nbytes, nullptr);
+}
+
+int KYTY_SYSV_ABI KernelMkdir(const char* path, uint16_t mode) {
+	const int r = KernelMkdirImpl(path, mode);
+	if (Nhl27SaveTrace::Enabled() && Nhl27SaveTrace::IsSavePath(path)) {
+		NHL27SAVE_LINE("mkdir %s -> %d", path, r);
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI KernelRmdir(const char* path) {
+	const int r = KernelRmdirImpl(path);
+	if (Nhl27SaveTrace::Enabled() && Nhl27SaveTrace::IsSavePath(path)) {
+		NHL27SAVE_LINE("rmdir %s -> %d", path, r);
+	}
+	return r;
 }
 
 } // namespace Libs::LibKernel::FileSystem

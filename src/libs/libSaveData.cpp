@@ -9,6 +9,7 @@
 #include "kernel/fileSystem.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "libs/nhl27SaveTrace.h"
 #include "libs/saveDataMountSlots.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
@@ -1293,6 +1294,188 @@ int KYTY_SYSV_ABI SaveDataSaveIcon(const SaveDataMountPoint* mount_point,
 	return OK;
 }
 
+// ---- NHL debugging (probe S1): traced SaveData entry points. Each calls the unchanged function and
+// logs arguments, result and guest callers (KYTY_NHL_SAVE_TRACE=0 disables). ----------------------
+
+static const char* TraceDir(const SceSaveDataDirName* dir) {
+	return (dir != nullptr && std::memchr(dir->data, 0, sizeof(dir->data)) != nullptr) ? dir->data : "<none>";
+}
+
+static const char* TraceMount(const SaveDataMountPoint* mp) {
+	return (mp != nullptr && std::memchr(mp->data, 0, sizeof(mp->data)) != nullptr) ? mp->data : "<none>";
+}
+
+int KYTY_SYSV_ABI TracedInitialize3(const void* init) {
+	const int r = SaveDataInitialize3(init);
+	NHL27SAVE_LINE("SaveDataInitialize3 -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedTerminate() {
+	const int r = SaveDataTerminate();
+	NHL27SAVE_LINE("SaveDataTerminate -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedCreateTransactionResource(uint32_t size) {
+	const int r = SaveDataCreateTransactionResource(size);
+	NHL27SAVE_LINE("SaveDataCreateTransactionResource size=%u -> %d", size, r);
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedDeleteTransactionResource(int32_t resource) {
+	const int r = SaveDataDeleteTransactionResource(resource);
+	NHL27SAVE_LINE("SaveDataDeleteTransactionResource res=%d -> 0x%08x", resource, static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedDirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameSearchResult* result) {
+	const int r = SaveDataDirNameSearch(cond, result);
+	if (Nhl27SaveTrace::Enabled()) {
+		std::string names;
+		if (r == OK && result != nullptr && result->dir_names != nullptr) {
+			for (uint32_t i = 0; i < result->set_num && i < 24; i++) {
+				names += (i == 0 ? "" : ",");
+				names += TraceDir(&result->dir_names[i]);
+			}
+		}
+		NHL27SAVE_LINE("SaveDataDirNameSearch dir=%s key=%u order=%u max=%u -> 0x%08x hit=%u set=%u params=%d infos=%d names=[%s]",
+		               cond != nullptr ? TraceDir(cond->dir_name) : "<null>",
+		               cond != nullptr ? static_cast<uint32_t>(cond->key) : 0u,
+		               cond != nullptr ? static_cast<uint32_t>(cond->order) : 0u,
+		               result != nullptr ? result->dir_names_num : 0u, static_cast<uint32_t>(r),
+		               result != nullptr ? result->hit_num : 0u, result != nullptr ? result->set_num : 0u,
+		               (result != nullptr && result->params != nullptr) ? 1 : 0,
+		               (result != nullptr && result->infos != nullptr) ? 1 : 0, names.c_str());
+	}
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedMount3(const struct SaveDataMount3* mount, SaveDataMountResult* mount_result) {
+	const int r = SaveDataMount3(mount, mount_result);
+	NHL27SAVE_LINE("SaveDataMount3 dir=%s mode=0x%x blocks=%llu res=%d -> 0x%08x mp=%s status=%u",
+	               mount != nullptr ? TraceDir(mount->dir_name) : "<null>",
+	               mount != nullptr ? mount->mount_mode : 0u,
+	               mount != nullptr ? static_cast<unsigned long long>(mount->blocks) : 0ull,
+	               mount != nullptr ? mount->resource : 0, static_cast<uint32_t>(r),
+	               (r == OK && mount_result != nullptr) ? TraceMount(&mount_result->mount_point) : "-",
+	               (r == OK && mount_result != nullptr) ? mount_result->mount_status : 0u);
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedSetupSaveDataMemory2(const SaveDataMemorySetup2* setup_param, SaveDataMemorySetupResult* result) {
+	const int r = SaveDataSetupSaveDataMemory2(setup_param, result);
+	NHL27SAVE_LINE("SaveDataSetupSaveDataMemory2 -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedGetSaveDataMemory2(SaveDataMemoryGet2* get_param) {
+	const int r = SaveDataGetSaveDataMemory2(get_param);
+	NHL27SAVE_LINE("SaveDataGetSaveDataMemory2 -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedSetSaveDataMemory2(const SaveDataMemorySet2* set_param) {
+	const int r = SaveDataSetSaveDataMemory2(set_param);
+	NHL27SAVE_LINE("SaveDataSetSaveDataMemory2 -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedSyncSaveDataMemory(const SaveDataMemorySync* sync_param) {
+	const int r = SaveDataSyncSaveDataMemory(sync_param);
+	NHL27SAVE_LINE("SaveDataSyncSaveDataMemory -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedGetEventResult(const void* event_param, SaveDataEvent* event) {
+	const int r = SaveDataGetEventResult(event_param, event);
+	NHL27SAVE_LINE("SaveDataGetEventResult -> 0x%08x type=%u error=0x%08x dir=%s", static_cast<uint32_t>(r),
+	               (r == OK && event != nullptr) ? event->type : 0u,
+	               (r == OK && event != nullptr) ? static_cast<uint32_t>(event->error_code) : 0u,
+	               (r == OK && event != nullptr) ? TraceDir(&event->dir_name) : "-");
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedTransferringMount(const struct SaveDataTransferringMount* mount, SaveDataMountResult* mount_result) {
+	const int r = SaveDataTransferringMount(mount, mount_result);
+	NHL27SAVE_LINE("SaveDataTransferringMount -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedBackup(const struct SaveDataBackup* backup) {
+	const int r = SaveDataBackup(backup);
+	NHL27SAVE_LINE("SaveDataBackup dir=%s -> 0x%08x", backup != nullptr ? TraceDir(backup->dir_name) : "<null>",
+	               static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedUmount2(uint32_t mode, const SaveDataMountPoint* mount_point) {
+	const char* mp = TraceMount(mount_point);
+	const std::string saved = mp;
+	const int r = SaveDataUmount2(mode, mount_point);
+	NHL27SAVE_LINE("SaveDataUmount2 mp=%s mode=0x%x -> 0x%08x", saved.c_str(), mode, static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedPrepare(const SaveDataMountPoint* mount_point, const SaveDataPrepareParam* param) {
+	const int r = SaveDataPrepare(mount_point, param);
+	NHL27SAVE_LINE("SaveDataPrepare mp=%s -> 0x%08x", TraceMount(mount_point), static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedCommit(const SaveDataCommitParam* param) {
+	const int r = SaveDataCommit(param);
+	NHL27SAVE_LINE("SaveDataCommit -> 0x%08x", static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedDelete(const struct SaveDataDelete* del) {
+	const int r = SaveDataDelete(del);
+	NHL27SAVE_LINE("SaveDataDelete dir=%s -> 0x%08x", del != nullptr ? TraceDir(del->dir_name) : "<null>",
+	               static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedGetParam(const SaveDataMountPoint* mount_point, uint32_t param_type, void* param_buf,
+                                 size_t param_buf_size, size_t* got_size) {
+	const int r = SaveDataGetParam(mount_point, param_type, param_buf, param_buf_size, got_size);
+	NHL27SAVE_LINE("SaveDataGetParam mp=%s type=%u bufsize=%llu -> 0x%08x", TraceMount(mount_point), param_type,
+	               static_cast<unsigned long long>(param_buf_size), static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedSetParam(const SaveDataMountPoint* mount_point, uint32_t param_type, const void* param_buf,
+                                 size_t param_buf_size) {
+	const int r = SaveDataSetParam(mount_point, param_type, param_buf, param_buf_size);
+	NHL27SAVE_LINE("SaveDataSetParam mp=%s type=%u bufsize=%llu -> 0x%08x", TraceMount(mount_point), param_type,
+	               static_cast<unsigned long long>(param_buf_size), static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedGetMountInfo(const SaveDataMountPoint* mount_point, SaveDataMountInfo* info) {
+	const int r = SaveDataGetMountInfo(mount_point, info);
+	NHL27SAVE_LINE("SaveDataGetMountInfo mp=%s -> 0x%08x", TraceMount(mount_point), static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedSaveIcon(const SaveDataMountPoint* mount_point, const SaveDataIcon* icon) {
+	const int r = SaveDataSaveIcon(mount_point, icon);
+	NHL27SAVE_LINE("SaveDataSaveIcon mp=%s -> 0x%08x", TraceMount(mount_point), static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedSaveIconByPath(const SaveDataMountPoint* mount_point, const char* path) {
+	const int r = SaveDataSaveIconByPath(mount_point, path);
+	NHL27SAVE_LINE("SaveDataSaveIconByPath mp=%s -> 0x%08x", TraceMount(mount_point), static_cast<uint32_t>(r));
+	return r;
+}
+
+int KYTY_SYSV_ABI TracedLoadIcon(const SaveDataMountPoint* mount_point, SaveDataIcon* icon) {
+	const int r = SaveDataLoadIcon(mount_point, icon);
+	NHL27SAVE_LINE("SaveDataLoadIcon mp=%s -> 0x%08x", TraceMount(mount_point), static_cast<uint32_t>(r));
+	return r;
+}
+
 } // namespace SaveData
 
 namespace LibSaveDataNative {
@@ -1300,62 +1483,62 @@ namespace LibSaveDataNative {
 LIB_VERSION("SaveData_native", 1, "SaveData_native", 1, 1);
 
 LIB_DEFINE(InitSaveDataNative_1) {
-	LIB_FUNC("TywrFKCoLGY", ::Libs::SaveData::SaveDataInitialize3);
-	LIB_FUNC("dyIhnXq-0SM", ::Libs::SaveData::SaveDataDirNameSearch);
-	LIB_FUNC("PHnuI4LhuRk", ::Libs::SaveData::SaveDataDirNameSearch);
-	LIB_FUNC("ZP4e7rlzOUk", ::Libs::SaveData::SaveDataMount3);
-	LIB_FUNC("gjRZNnw0JPE", ::Libs::SaveData::SaveDataCreateTransactionResource);
-	LIB_FUNC("lJUQuaKqoKY", ::Libs::SaveData::SaveDataDeleteTransactionResource);
-	LIB_FUNC("sDCBrmc61XU", ::Libs::SaveData::SaveDataPrepare);
-	LIB_FUNC("ie7qhZ4X0Cc", ::Libs::SaveData::SaveDataCommit);
-	LIB_FUNC("oQySEUfgXRA", ::Libs::SaveData::SaveDataSetupSaveDataMemory2);
-	LIB_FUNC("QwOO7vegnV8", ::Libs::SaveData::SaveDataGetSaveDataMemory2);
-	LIB_FUNC("cduy9v4YmT4", ::Libs::SaveData::SaveDataSetSaveDataMemory2);
-	LIB_FUNC("wiT9jeC7xPw", ::Libs::SaveData::SaveDataSyncSaveDataMemory);
-	LIB_FUNC("j8xKtiFj0SY", ::Libs::SaveData::SaveDataGetEventResult);
-	LIB_FUNC("WAzWTZm1H+I", ::Libs::SaveData::SaveDataTransferringMount);
-	LIB_FUNC("RjMlsR8EXrw", ::Libs::SaveData::SaveDataTransferringMount);
-	LIB_FUNC("z1JA8-iJt3k", ::Libs::SaveData::SaveDataBackup);
-	LIB_FUNC("uW4vfTwMQVo", ::Libs::SaveData::SaveDataUmount2);
-	LIB_FUNC("S1GkePI17zQ", ::Libs::SaveData::SaveDataDelete);
-	LIB_FUNC("85zul--eGXs", ::Libs::SaveData::SaveDataSetParam);
-	LIB_FUNC("XgvSuIdnMlw", ::Libs::SaveData::SaveDataGetParam);
-	LIB_FUNC("65VH0Qaaz6s", ::Libs::SaveData::SaveDataGetMountInfo);
-	LIB_FUNC("c88Yy54Mx0w", ::Libs::SaveData::SaveDataSaveIcon);
-	LIB_FUNC("Z7z6HXWORJY", ::Libs::SaveData::SaveDataSaveIconByPath);
-	LIB_FUNC("cGjO3wM3V28", ::Libs::SaveData::SaveDataLoadIcon);
-	LIB_FUNC("X4MYzukPc3g", ::Libs::SaveData::SaveDataDirNameSearch);
-	LIB_FUNC("yKDy8S5yLA0", ::Libs::SaveData::SaveDataTerminate);
+	LIB_FUNC("TywrFKCoLGY", ::Libs::SaveData::TracedInitialize3);
+	LIB_FUNC("dyIhnXq-0SM", ::Libs::SaveData::TracedDirNameSearch);
+	LIB_FUNC("PHnuI4LhuRk", ::Libs::SaveData::TracedDirNameSearch);
+	LIB_FUNC("ZP4e7rlzOUk", ::Libs::SaveData::TracedMount3);
+	LIB_FUNC("gjRZNnw0JPE", ::Libs::SaveData::TracedCreateTransactionResource);
+	LIB_FUNC("lJUQuaKqoKY", ::Libs::SaveData::TracedDeleteTransactionResource);
+	LIB_FUNC("sDCBrmc61XU", ::Libs::SaveData::TracedPrepare);
+	LIB_FUNC("ie7qhZ4X0Cc", ::Libs::SaveData::TracedCommit);
+	LIB_FUNC("oQySEUfgXRA", ::Libs::SaveData::TracedSetupSaveDataMemory2);
+	LIB_FUNC("QwOO7vegnV8", ::Libs::SaveData::TracedGetSaveDataMemory2);
+	LIB_FUNC("cduy9v4YmT4", ::Libs::SaveData::TracedSetSaveDataMemory2);
+	LIB_FUNC("wiT9jeC7xPw", ::Libs::SaveData::TracedSyncSaveDataMemory);
+	LIB_FUNC("j8xKtiFj0SY", ::Libs::SaveData::TracedGetEventResult);
+	LIB_FUNC("WAzWTZm1H+I", ::Libs::SaveData::TracedTransferringMount);
+	LIB_FUNC("RjMlsR8EXrw", ::Libs::SaveData::TracedTransferringMount);
+	LIB_FUNC("z1JA8-iJt3k", ::Libs::SaveData::TracedBackup);
+	LIB_FUNC("uW4vfTwMQVo", ::Libs::SaveData::TracedUmount2);
+	LIB_FUNC("S1GkePI17zQ", ::Libs::SaveData::TracedDelete);
+	LIB_FUNC("85zul--eGXs", ::Libs::SaveData::TracedSetParam);
+	LIB_FUNC("XgvSuIdnMlw", ::Libs::SaveData::TracedGetParam);
+	LIB_FUNC("65VH0Qaaz6s", ::Libs::SaveData::TracedGetMountInfo);
+	LIB_FUNC("c88Yy54Mx0w", ::Libs::SaveData::TracedSaveIcon);
+	LIB_FUNC("Z7z6HXWORJY", ::Libs::SaveData::TracedSaveIconByPath);
+	LIB_FUNC("cGjO3wM3V28", ::Libs::SaveData::TracedLoadIcon);
+	LIB_FUNC("X4MYzukPc3g", ::Libs::SaveData::TracedDirNameSearch);
+	LIB_FUNC("yKDy8S5yLA0", ::Libs::SaveData::TracedTerminate);
 }
 
 } // namespace LibSaveDataNative
 
 LIB_DEFINE(InitSaveData_1) {
-	LIB_FUNC("TywrFKCoLGY", SaveData::SaveDataInitialize3);
-	LIB_FUNC("dyIhnXq-0SM", SaveData::SaveDataDirNameSearch);
-	LIB_FUNC("ZP4e7rlzOUk", SaveData::SaveDataMount3);
-	LIB_FUNC("gjRZNnw0JPE", SaveData::SaveDataCreateTransactionResource);
-	LIB_FUNC("lJUQuaKqoKY", SaveData::SaveDataDeleteTransactionResource);
-	LIB_FUNC("sDCBrmc61XU", SaveData::SaveDataPrepare);
-	LIB_FUNC("ie7qhZ4X0Cc", SaveData::SaveDataCommit);
-	LIB_FUNC("oQySEUfgXRA", SaveData::SaveDataSetupSaveDataMemory2);
-	LIB_FUNC("QwOO7vegnV8", SaveData::SaveDataGetSaveDataMemory2);
-	LIB_FUNC("cduy9v4YmT4", SaveData::SaveDataSetSaveDataMemory2);
-	LIB_FUNC("wiT9jeC7xPw", SaveData::SaveDataSyncSaveDataMemory);
-	LIB_FUNC("j8xKtiFj0SY", SaveData::SaveDataGetEventResult);
-	LIB_FUNC("WAzWTZm1H+I", SaveData::SaveDataTransferringMount);
-	LIB_FUNC("RjMlsR8EXrw", SaveData::SaveDataTransferringMount);
-	LIB_FUNC("z1JA8-iJt3k", SaveData::SaveDataBackup);
-	LIB_FUNC("uW4vfTwMQVo", SaveData::SaveDataUmount2);
-	LIB_FUNC("S1GkePI17zQ", SaveData::SaveDataDelete);
-	LIB_FUNC("85zul--eGXs", SaveData::SaveDataSetParam);
-	LIB_FUNC("XgvSuIdnMlw", SaveData::SaveDataGetParam);
-	LIB_FUNC("65VH0Qaaz6s", SaveData::SaveDataGetMountInfo);
-	LIB_FUNC("c88Yy54Mx0w", SaveData::SaveDataSaveIcon);
-	LIB_FUNC("Z7z6HXWORJY", SaveData::SaveDataSaveIconByPath);
-	LIB_FUNC("cGjO3wM3V28", SaveData::SaveDataLoadIcon);
-	LIB_FUNC("X4MYzukPc3g", SaveData::SaveDataDirNameSearch);
-	LIB_FUNC("yKDy8S5yLA0", SaveData::SaveDataTerminate);
+	LIB_FUNC("TywrFKCoLGY", SaveData::TracedInitialize3);
+	LIB_FUNC("dyIhnXq-0SM", SaveData::TracedDirNameSearch);
+	LIB_FUNC("ZP4e7rlzOUk", SaveData::TracedMount3);
+	LIB_FUNC("gjRZNnw0JPE", SaveData::TracedCreateTransactionResource);
+	LIB_FUNC("lJUQuaKqoKY", SaveData::TracedDeleteTransactionResource);
+	LIB_FUNC("sDCBrmc61XU", SaveData::TracedPrepare);
+	LIB_FUNC("ie7qhZ4X0Cc", SaveData::TracedCommit);
+	LIB_FUNC("oQySEUfgXRA", SaveData::TracedSetupSaveDataMemory2);
+	LIB_FUNC("QwOO7vegnV8", SaveData::TracedGetSaveDataMemory2);
+	LIB_FUNC("cduy9v4YmT4", SaveData::TracedSetSaveDataMemory2);
+	LIB_FUNC("wiT9jeC7xPw", SaveData::TracedSyncSaveDataMemory);
+	LIB_FUNC("j8xKtiFj0SY", SaveData::TracedGetEventResult);
+	LIB_FUNC("WAzWTZm1H+I", SaveData::TracedTransferringMount);
+	LIB_FUNC("RjMlsR8EXrw", SaveData::TracedTransferringMount);
+	LIB_FUNC("z1JA8-iJt3k", SaveData::TracedBackup);
+	LIB_FUNC("uW4vfTwMQVo", SaveData::TracedUmount2);
+	LIB_FUNC("S1GkePI17zQ", SaveData::TracedDelete);
+	LIB_FUNC("85zul--eGXs", SaveData::TracedSetParam);
+	LIB_FUNC("XgvSuIdnMlw", SaveData::TracedGetParam);
+	LIB_FUNC("65VH0Qaaz6s", SaveData::TracedGetMountInfo);
+	LIB_FUNC("c88Yy54Mx0w", SaveData::TracedSaveIcon);
+	LIB_FUNC("Z7z6HXWORJY", SaveData::TracedSaveIconByPath);
+	LIB_FUNC("cGjO3wM3V28", SaveData::TracedLoadIcon);
+	LIB_FUNC("X4MYzukPc3g", SaveData::TracedDirNameSearch);
+	LIB_FUNC("yKDy8S5yLA0", SaveData::TracedTerminate);
 
 	LibSaveDataNative::InitSaveDataNative_1(s);
 }
