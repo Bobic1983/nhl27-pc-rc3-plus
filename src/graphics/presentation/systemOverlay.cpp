@@ -590,12 +590,26 @@ std::string VisibleText(const Ime::HostSnapshot& snapshot, size_t max_units) {
 	return Common::Utf16ToUtf8(visible.c_str());
 }
 
+// OSK1 (30.11.2026): the on-screen keyboard is larger and follows the console language (German).
+bool GermanKeyboard() {
+	static const bool german = Common::Localization::LocaleName(Config::GetConsoleLanguage()).starts_with("de");
+	return german;
+}
+
+// The text for the console language.
+const char* KeyText(const char* english, const char* german) {
+	return GermanKeyboard() ? german : english;
+}
+
+// The panel, its keys and its text are this much larger than the console's own keyboard.
+constexpr float ImeScale = 1.5f;
+
 const char* EnterLabel(Ime::EnterLabel label) {
 	switch (label) {
-		case Ime::EnterLabel::Send: return "Send";
-		case Ime::EnterLabel::Search: return "Search";
-		case Ime::EnterLabel::Go: return "Go";
-		default: return "Done";
+		case Ime::EnterLabel::Send: return KeyText("Send", "Senden");
+		case Ime::EnterLabel::Search: return KeyText("Search", "Suchen");
+		case Ime::EnterLabel::Go: return KeyText("Go", "Los");
+		default: return KeyText("Done", "Fertig");
 	}
 }
 
@@ -1217,22 +1231,25 @@ struct SystemOverlay::Impl {
 	}
 
 	void DrawKeyRows(const Ime::HostSnapshot& snapshot, float width) {
-		static constexpr std::array<std::string_view, 4> lower   = {"1234567890", "qwertyuiop",
-		                                                            "asdfghjkl", "zxcvbnm"};
-		static constexpr std::array<std::string_view, 4> upper   = {"1234567890", "QWERTYUIOP",
-		                                                            "ASDFGHJKL", "ZXCVBNM"};
-		static constexpr std::array<std::string_view, 3> symbols = {"1234567890", "!@#$%^&*()",
-		                                                            "-_=+/:?."};
-		static constexpr std::array<std::string_view, 4> number  = {"123", "456", "789", "-0."};
+		using Row = std::u16string_view;
+		static constexpr std::array<Row, 4> lower     = {u"1234567890", u"qwertyuiop", u"asdfghjkl", u"zxcvbnm"};
+		static constexpr std::array<Row, 4> upper     = {u"1234567890", u"QWERTYUIOP", u"ASDFGHJKL", u"ZXCVBNM"};
+		static constexpr std::array<Row, 4> lower_de  = {u"1234567890", u"qwertzuiop\u00fc",
+		                                                 u"asdfghjkl\u00f6\u00e4", u"yxcvbnm\u00df"};
+		static constexpr std::array<Row, 4> upper_de  = {u"1234567890", u"QWERTZUIOP\u00dc",
+		                                                 u"ASDFGHJKL\u00d6\u00c4", u"YXCVBNM\u00df"};
+		static constexpr std::array<Row, 3> symbols   = {u"1234567890", u"!@#$%^&*()", u"-_=+/:?."};
+		static constexpr std::array<Row, 4> number    = {u"123", u"456", u"789", u"-0."};
 
-		std::span<const std::string_view> rows;
+		std::span<const Row> rows;
 		if (snapshot.type == Ime::Type::Number) {
 			rows = number;
 		} else if (symbol_mode) {
 			rows = symbols;
 		} else {
-			rows = shift ? std::span<const std::string_view>(upper)
-			             : std::span<const std::string_view>(lower);
+			const bool german = GermanKeyboard();
+			rows = shift ? std::span<const Row>(german ? upper_de : upper)
+			             : std::span<const Row>(german ? lower_de : lower);
 		}
 		bool   first     = focus_pending;
 		size_t row_index = 0;
@@ -1244,9 +1261,9 @@ struct SystemOverlay::Impl {
 			ImGui::PushID(static_cast<int>(row_index++));
 			for (size_t i = 0; i < row.size(); i++) {
 				ImGui::PushID(static_cast<int>(i));
-				const char label[2] = {row[i], '\0'};
-				KeyButton(label, static_cast<char16_t>(row[i]), snapshot.generation, key_width,
-				          first);
+				const char16_t    unit[2] = {row[i], u'\0'};
+				const std::string label   = Common::Utf16ToUtf8(unit);
+				KeyButton(label.c_str(), row[i], snapshot.generation, key_width, first);
 				first = false;
 				ImGui::PopID();
 				if (i + 1 < row.size()) ImGui::SameLine();
@@ -1263,9 +1280,9 @@ struct SystemOverlay::Impl {
 		const float  reference_height = over_2k ? 2160.0f : 1080.0f;
 		const float  scale_x          = display.x / reference_width;
 		const float  scale_y          = display.y / reference_height;
-		const float  width            = static_cast<float>(snapshot.panel_width) * scale_x;
-		const float  height           = static_cast<float>(snapshot.panel_height) * scale_y;
-		ui_scale                      = std::min(scale_x, scale_y) * (over_2k ? 2.0f : 1.0f);
+		const float  width  = std::min(static_cast<float>(snapshot.panel_width) * scale_x * ImeScale, display.x);
+		const float  height = std::min(static_cast<float>(snapshot.panel_height) * scale_y * ImeScale, display.y);
+		ui_scale            = std::min(scale_x, scale_y) * (over_2k ? 2.0f : 1.0f) * ImeScale;
 		button_height                 = std::max(28.0f, 42.0f * ui_scale);
 
 		const ImVec2 pivot {AlignmentPivot(snapshot.horizontal_alignment),
@@ -1278,7 +1295,7 @@ struct SystemOverlay::Impl {
 		const ImVec2 base_position {snapshot.posx * scale_x - pivot.x * width,
 		                            snapshot.posy * scale_y - pivot.y * height};
 		ImVec2       position {base_position.x + panel_offset.x, base_position.y + panel_offset.y};
-		if ((snapshot.option & Ime::OPTION_DISABLE_POSITION_ADJ) == 0) {
+		{ // Always inside the picture: the panel is larger than the game expects.
 			position.x   = std::clamp(position.x, 0.0f, std::max(display.x - width, 0.0f));
 			position.y   = std::clamp(position.y, 0.0f, std::max(display.y - height, 0.0f));
 			panel_offset = {position.x - base_position.x, position.y - base_position.y};
@@ -1287,9 +1304,10 @@ struct SystemOverlay::Impl {
 		ImGui::SetNextWindowSize({width, height}, ImGuiCond_Always);
 		constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
 		                                   ImGuiWindowFlags_NoSavedSettings;
+		ImGui::PushFont(nullptr, std::max(13.0f, 16.0f * ui_scale)); // the text grows with the keys
 		ImGui::Begin("##Ime", nullptr, flags);
 
-		const std::u16string title = snapshot.title.empty() ? u"Enter text" : snapshot.title;
+		const std::u16string title = snapshot.title.empty() ? (GermanKeyboard() ? u"Text eingeben" : u"Enter text") : snapshot.title;
 		if (!snapshot.key_panel_visible) {
 			std::string compact     = Common::Utf16ToUtf8(title.c_str()) + ": ";
 			const float glyph_width = std::max(ImGui::CalcTextSize("M").x, 1.0f);
@@ -1303,7 +1321,7 @@ struct SystemOverlay::Impl {
 			               : VisibleText(snapshot, visible_units);
 			ImGui::TextUnformatted(compact.c_str());
 			const float compact_height = std::min(button_height, 28.0f * ui_scale);
-			if (ImGui::Button("Cancel", {90.0f * ui_scale, compact_height})) {
+			if (ImGui::Button(KeyText("Cancel", "Abbrechen"), {90.0f * ui_scale, compact_height})) {
 				Ime::HostCancel(snapshot.generation);
 			}
 			ImGui::SameLine();
@@ -1312,6 +1330,7 @@ struct SystemOverlay::Impl {
 				Ime::HostAccept(snapshot.generation);
 			}
 			ImGui::End();
+			ImGui::PopFont();
 			return;
 		}
 
@@ -1339,15 +1358,15 @@ struct SystemOverlay::Impl {
 		const float content_width = ImGui::GetContentRegionAvail().x;
 		DrawKeyRows(snapshot, content_width);
 		if (snapshot.type != Ime::Type::Number) {
-			if (ImGui::Button(shift ? "Lower" : "Shift", {84.0f * ui_scale, button_height})) {
+			if (ImGui::Button(shift ? KeyText("Lower", "Klein") : KeyText("Shift", "Gro\u00df"), {84.0f * ui_scale, button_height})) {
 				shift = !shift;
 			}
 			ImGui::SameLine();
-			if (ImGui::Button(symbol_mode ? "ABC" : "Symbols", {84.0f * ui_scale, button_height})) {
+			if (ImGui::Button(symbol_mode ? "ABC" : KeyText("Symbols", "Zeichen"), {84.0f * ui_scale, button_height})) {
 				symbol_mode = !symbol_mode;
 			}
 			ImGui::SameLine();
-			if (ImGui::Button("Space", {120.0f * ui_scale, button_height})) {
+			if (ImGui::Button(KeyText("Space", "Leerzeichen"), {120.0f * ui_scale, button_height})) {
 				Ime::HostInsertText(snapshot.generation, u" ");
 			}
 			ImGui::SameLine();
@@ -1355,17 +1374,17 @@ struct SystemOverlay::Impl {
 		const float action_width = snapshot.type == Ime::Type::Number
 		                               ? std::max((content_width - 16.0f) / 3.0f, 48.0f)
 		                               : 100.0f * ui_scale;
-		if (ImGui::Button("Backspace", {action_width, button_height})) {
+		if (ImGui::Button(KeyText("Backspace", "L\u00f6schen"), {action_width, button_height})) {
 			Ime::HostBackspace(snapshot.generation);
 		}
 		ImGui::SameLine();
 		if ((snapshot.option & Ime::OPTION_MULTILINE) != 0) {
-			if (ImGui::Button("Newline", {action_width, button_height})) {
+			if (ImGui::Button(KeyText("Newline", "Neue Zeile"), {action_width, button_height})) {
 				Ime::HostInsertText(snapshot.generation, u"\n");
 			}
 			ImGui::SameLine();
 		}
-		if (ImGui::Button("Cancel", {action_width, button_height})) {
+		if (ImGui::Button(KeyText("Cancel", "Abbrechen"), {action_width, button_height})) {
 			Ime::HostCancel(snapshot.generation);
 		}
 		ImGui::SameLine();
@@ -1373,6 +1392,7 @@ struct SystemOverlay::Impl {
 			Ime::HostAccept(snapshot.generation);
 		}
 		ImGui::End();
+		ImGui::PopFont();
 	}
 
 	void DrawDialog(const SystemDialog::HostSnapshot& snapshot, vk::Extent2D extent) {
