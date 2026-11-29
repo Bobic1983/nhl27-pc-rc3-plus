@@ -252,7 +252,7 @@ public:
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
 	// M1: FillBuffer's metadata clear, TextureCache::ClearMetaCovered(vaddr, size). Defined in textureCache.cpp
 	// (as in Faceoff v0.40.0) so that FillBuffer keeps its PGO profile.
-	void ClearFillMeta(uint64_t vaddr, uint64_t size);
+	void ClearFillMeta(uint64_t vaddr, uint64_t size, uint32_t value);
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.

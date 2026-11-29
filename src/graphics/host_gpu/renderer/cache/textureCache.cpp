@@ -415,7 +415,7 @@ namespace K3 {
 static bool Enabled() {
 	static const bool on = [] {
 		const char* v       = std::getenv("KYTY_NHL_K3");
-		const bool  enabled = v == nullptr || v[0] != '0';
+		const bool  enabled = v != nullptr && v[0] == '1'; // K4c: off unless KYTY_NHL_K3=1
 		std::printf("NHL27K3: rev=c on=%d\n", enabled ? 1 : 0);
 		return enabled;
 	}();
@@ -509,6 +509,112 @@ static void Sampled(Image& image) {
 	image.k3_src |= 8;
 }
 } // namespace K3
+
+// K4c (29.11.2026): is a depth target's HTile clear lost or invented? No behaviour change. Counted in the
+// NHL27K3C line. KYTY_NHL_K4=0 = off.
+namespace K4 {
+static bool Enabled() {
+	static const bool on = [] {
+		const char* v       = std::getenv("KYTY_NHL_K4");
+		const bool  enabled = v == nullptr || v[0] != '0';
+		std::printf("NHL27K4: rev=c on=%d\n", enabled ? 1 : 0);
+		return enabled;
+	}();
+	return on;
+}
+struct Fill {
+	uint64_t size    = 0;
+	uint64_t seq     = 0;
+	int64_t  ms      = 0;
+	uint32_t value   = 0;
+	uint32_t verdict = 0; // 0 no surface registered at the base, 1 shorter than a layer, 2 covers
+};
+static std::mutex                             g_mutex;
+static std::map<uint64_t, Fill>               g_fills;    // fill base -> last fill
+static std::unordered_map<uint64_t, uint64_t> g_acquired; // metadata base -> fill sequence at last acquisition
+static uint64_t                               g_seq = 0;
+static int64_t NowMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+static uint32_t ValueClass(uint32_t value) {
+	return value == 0 ? 0u : value == 0xfffc000fu ? 1u : value == 0xffffffffu ? 2u : 3u;
+}
+static void Count(const char* what, const ImageInfo& info, uint32_t flags, int extra) {
+	K3::Add(what, info.pixel_format, info.extent.width, info.extent.height, flags, extra,
+	        info.metadata.range.address);
+}
+// A metadata entry is dropped although it belongs to another registered image.
+[[gnu::noinline]] static void Dropped(const char* what, const Image* owner, bool foreign) {
+	if (Enabled() && foreign && owner != nullptr && owner->registered && K3::Big(owner->info)) {
+		Count(what, owner->info, owner->k4_acquired ? 1u : 0u, 0);
+	}
+}
+// Binding a depth target. An entry made anew for an image that was bound before starts as "cleared" if the image
+// has htile_initial_clear: a clear the game never asked for (meta_spurious, flags 1).
+[[gnu::noinline]] static void Bound(Image& image, bool inserted) {
+	if (Enabled() && K3::Big(image.info) && inserted) {
+		Count(image.k4_acquired ? "meta_spurious" : "meta_first", image.info,
+		      image.info.htile_initial_clear ? 1u : 0u, 0);
+	}
+	image.k4_acquired = true;
+}
+} // namespace K4
+
+// verdict of the fill in the flags' low nibble, value class in the next one: 0 = 0, 1 = 0xfffc000f, 2 = ~0, 3 = other.
+[[gnu::noinline]] void TextureCache::K4NoteFill(uint64_t address, uint64_t bytes, uint32_t value) {
+	if (!K4::Enabled() || address == 0 || bytes < 0x400) {
+		return;
+	}
+	const uint32_t verdict = !IsMeta(address) ? 0u : MetaCovered(address, bytes) ? 2u : 1u;
+	const std::lock_guard lock(K4::g_mutex);
+	const int64_t         now = K4::NowMs();
+	if (K4::g_fills.size() >= 256) {
+		std::erase_if(K4::g_fills, [now](const auto& fill) { return now - fill.second.ms > 2000; });
+	}
+	if (K4::g_fills.size() >= 1024) {
+		K3::Add("fill_drop", vk::Format::eUndefined, 0, 0, 0, 0, address);
+		return;
+	}
+	K4::g_fills[address] = {bytes, ++K4::g_seq, now, value, verdict};
+}
+
+// lost_clear: a uniform fill over the metadata base since the last acquisition, but this one does not clear.
+[[gnu::noinline]] void TextureCache::K4NoteAcquire(ImageId id, const ImageDesc& desc, bool meta_clear,
+                                                  bool register_clear) {
+	if (!K4::Enabled() || desc.info.metadata.kind != ImageMetadataKind::Htile || !K3::Big(desc.info)) {
+		return;
+	}
+	const auto            base = desc.info.metadata.range.address;
+	const std::lock_guard lock(K4::g_mutex);
+	const auto            last = std::exchange(K4::g_acquired[base], K4::g_seq);
+	const int64_t         now  = K4::NowMs();
+	// Newest fill over the base since the last acquisition.
+	const K4::Fill* fill = nullptr;
+	bool            exact = false;
+	for (const auto& [address, candidate]: K4::g_fills) {
+		if (address > base) {
+			break;
+		}
+		if (base - address < candidate.size && candidate.seq > last && now - candidate.ms <= 2000 &&
+		    (fill == nullptr || candidate.seq > fill->seq)) {
+			fill  = &candidate;
+			exact = address == base;
+		}
+	}
+	if (meta_clear || register_clear) {
+		K4::Count(fill != nullptr ? "clear_fill" : "clear_nofill", desc.info,
+		          (meta_clear ? 1u : 0u) | (register_clear ? 2u : 0u), 0);
+	} else if (fill != nullptr) {
+		const auto& image = m_slot_images[id];
+		K4::Count("lost_clear", desc.info,
+		          (exact ? 1u : 0u) | (fill->verdict << 4u) | (K4::ValueClass(fill->value) << 8u) |
+		              (image.info.htile_initial_clear ? 0x1000u : 0u),
+		          fill->size >= desc.info.metadata.range.size ? 1 : 0);
+	} else {
+		K4::Count("plain", desc.info, 0, 0);
+	}
+}
 
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	BufferCache::PerfCount(BufferCache::PerfEvent::ImageInsert);
@@ -725,6 +831,9 @@ void TextureCache::DeleteImage(ImageId id) {
 	}
 	m_download_images.erase(id);
 	if (image->info.metadata.kind == ImageMetadataKind::Htile) {
+		if (const auto meta = m_surface_metas.find(image->info.metadata.range.address); meta != m_surface_metas.end()) {
+			K4::Dropped("meta_stolen", m_slot_images.try_get(meta->second.owner), meta->second.owner != id);
+		}
 		m_surface_metas.erase(image->info.metadata.range.address);
 	}
 	UnregisterImage(id);
@@ -1902,6 +2011,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		auto& image         = m_slot_images[id];
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile/CMask/FMask clear flag.
+		if (const auto meta = m_surface_metas.find(range.address); meta != m_surface_metas.end()) {
+			K4::Dropped("meta_colorerase", m_slot_images.try_get(meta->second.owner), true);
+		}
 		m_surface_metas.erase(range.address);
 		if (range.size == 0 || desc.info.resources.levels != 1) {
 			return;
@@ -2713,6 +2825,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
 		}
+		K4::Bound(image, inserted);
 		metadata->second.owner = id; // M1 (Faceoff v0.40 4fa0efd7): owner for GetMetaInfo/MetaCovered
 	}
 	RefreshImage(id);
@@ -3333,7 +3446,8 @@ bool TextureCache::ClearMetaCovered(uint64_t address, uint64_t bytes) {
 	return ClearMeta(address);
 }
 
-void BufferCache::ClearFillMeta(uint64_t vaddr, uint64_t size) {
+void BufferCache::ClearFillMeta(uint64_t vaddr, uint64_t size, uint32_t value) {
+	m_texture_cache.K4NoteFill(vaddr, size, value);
 	(void)m_texture_cache.ClearMetaCovered(vaddr, size);
 }
 

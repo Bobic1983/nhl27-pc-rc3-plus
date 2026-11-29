@@ -167,6 +167,7 @@ public:
 	ImageBinding     binding;
 	bool             registered     = false;
 	uint8_t          k3_src         = 0; // K3 diagnostic: 1 upload, 2 GPU write, 4 copy, 8 reported
+	bool             k4_acquired    = false; // K4c diagnostic: bound as a depth target before
 	// A large linear image: the guest reads it back as soon as a label says it is drawn.
 	bool             download_still = false;
 	mutable uint32_t query_epoch    = 0;

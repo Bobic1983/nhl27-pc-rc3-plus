@@ -150,6 +150,10 @@ public:
 	// ClearMeta under the MetaCovered test. KYTY_META_CLEAR_STRICT=0 or KYTY_META_CLEAR_COVER=0: old rule.
 	[[nodiscard]] bool ClearMetaCovered(uint64_t address, uint64_t bytes);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// K4c diagnostic, no behaviour change (KYTY_NHL_K4=0 = off): a uniform fill before its verdict, and a
+	// depth target acquisition after its clear decision.
+	void K4NoteFill(uint64_t address, uint64_t bytes, uint32_t value);
+	void K4NoteAcquire(ImageId id, const ImageDesc& desc, bool meta_clear, bool register_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();

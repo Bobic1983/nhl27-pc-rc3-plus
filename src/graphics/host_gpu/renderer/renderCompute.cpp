@@ -226,6 +226,17 @@ static bool MetaClearCover() {
 	return verdict == 0;
 }
 
+// K4c diagnostic: every uniform buffer fill, before the metadata clear rule decides.
+template <typename Resources>
+[[gnu::noinline]] static void NoteK4Fill(TextureCache& cache, const Resources& resources) {
+	const auto& fill = resources.uniform_fill;
+	if (fill.kind != ShaderRecompiler::IR::UniformFillKind::Buffer || fill.resource >= resources.buffers.size()) {
+		return;
+	}
+	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.resource]);
+	cache.K4NoteFill(descriptor.Base48(), descriptor.GetSize(), fill.value);
+}
+
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
                                                 const CommandBuffer&          buffer) {
 	const auto& program   = *input.stage.program;
@@ -1222,6 +1233,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		}
 		FillDiag(input_info, "direct", thread_group_x, thread_group_y, thread_group_z, mode, why);
 	}
+	NoteK4Fill(buffer.GetContext().GetTextureCache(), resources);
 	if (resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,

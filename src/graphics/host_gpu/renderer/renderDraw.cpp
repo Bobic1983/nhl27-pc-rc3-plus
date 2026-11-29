@@ -1099,6 +1099,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			const bool meta_clear =
 			    metadata.kind == ImageMetadataKind::Htile &&
 			    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
+			cache.K4NoteAcquire(depth.image_id, depth.desc, meta_clear, depth.depth_clear_enable);
 			depth.load_clear_aspects = {};
 			if (depth.depth_clear_enable || meta_clear)
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
