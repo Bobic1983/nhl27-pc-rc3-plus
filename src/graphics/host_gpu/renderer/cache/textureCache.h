@@ -153,7 +153,8 @@ public:
 	// K4c diagnostic, no behaviour change (KYTY_NHL_K4=0 = off): a uniform fill before its verdict, and a
 	// depth target acquisition after its clear decision.
 	void K4NoteFill(uint64_t address, uint64_t bytes, uint32_t value);
-	void K4NoteAcquire(ImageId id, const ImageDesc& desc, bool meta_clear, bool register_clear);
+	void K4NoteAcquire(ImageId id, const ImageDesc& desc, bool meta_clear, bool register_clear,
+	                   float clear_value, uint32_t zfunc);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();

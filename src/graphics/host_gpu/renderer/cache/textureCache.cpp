@@ -581,11 +581,14 @@ static void Count(const char* what, const ImageInfo& info, uint32_t flags, int e
 
 // lost_clear: a uniform fill over the metadata base since the last acquisition, but this one does not clear.
 [[gnu::noinline]] void TextureCache::K4NoteAcquire(ImageId id, const ImageDesc& desc, bool meta_clear,
-                                                  bool register_clear) {
+                                                  bool register_clear,
+                                                  float clear_value, uint32_t zfunc) {
 	if (!K4::Enabled() || desc.info.metadata.kind != ImageMetadataKind::Htile || !K3::Big(desc.info)) {
 		return;
 	}
 	const auto            base = desc.info.metadata.range.address;
+	// K5: which value the clear uses: 0 = 0.0, 1 = 1.0, 2 = other; bits 8-10 = guest zfunc.
+	const uint32_t value_class = clear_value == 0.0f ? 0u : clear_value == 1.0f ? 1u : 2u;
 	const std::lock_guard lock(K4::g_mutex);
 	const auto            last = std::exchange(K4::g_acquired[base], K4::g_seq);
 	const int64_t         now  = K4::NowMs();
@@ -604,7 +607,7 @@ static void Count(const char* what, const ImageInfo& info, uint32_t flags, int e
 	}
 	if (meta_clear || register_clear) {
 		K4::Count(fill != nullptr ? "clear_fill" : "clear_nofill", desc.info,
-		          (meta_clear ? 1u : 0u) | (register_clear ? 2u : 0u), 0);
+		          (meta_clear ? 1u : 0u) | (register_clear ? 2u : 0u) | (value_class << 4u) | (zfunc << 8u), 0);
 	} else if (fill != nullptr) {
 		const auto& image = m_slot_images[id];
 		K4::Count("lost_clear", desc.info,
