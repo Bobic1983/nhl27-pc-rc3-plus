@@ -18,6 +18,8 @@ uint64_t D2iCurrentSequence();
 void     D2iStartStallWatch();
 void     D2iFaultEnter(uint64_t address = 0, bool write = false);
 void     D2iFaultLeave();
+// P60: a presented frame and its length (KYTY_NHL_P60=1, see d2iStallWatch.cpp).
+void     P60NoteFrame(float dt_ms);
 // D2l: the step of HandleFault the calling thread is in (a string literal), shown by NHL27FAULTWAIT.
 void     D2iFaultPhase(const char* phase);
 

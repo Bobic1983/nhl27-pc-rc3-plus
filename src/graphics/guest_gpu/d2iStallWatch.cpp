@@ -14,6 +14,8 @@
 
 #include "graphics/guest_gpu/d2iDiag.h"
 
+#include "common/hitchWhy.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -442,7 +444,182 @@ void WatchLoop() {
 
 #endif // _WIN32
 
+// P60 (29.11.2026, measurement only, off unless KYTY_NHL_P60=1): a sampling profile of the execution
+// thread while the game asks for 60 Hz. Every 5 ms the thread is suspended for a moment, its
+// instruction pointer and the top of its stack are copied, and it is resumed. Samples and frames go
+// to p60_<time>.txt in the working directory, all sorting is done offline:
+//   M begin end name                    a module
+//   F frame dt_ms rate wall_ms          a presented frame (samples carry the number of the last one)
+//   S frame busy held_us rip|callers    busy = an operation is running, held_us = how long suspended
+//   C samples failed held_us max_us     the cost of the sampler itself, about once per second
+bool P60Enabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_NHL_P60");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+struct P60Frame {
+	std::atomic<float>   dt {0.0f};
+	std::atomic<int>     rate {0};
+	std::atomic<int64_t> wall_ms {0};
+};
+constexpr uint32_t              P60Frames = 256;
+std::array<P60Frame, P60Frames> g_p60_frames;
+std::atomic<uint32_t>           g_p60_frame {0};
+
+#if defined(_WIN32)
+
+void P60Loop() {
+	const auto wall = std::time(nullptr);
+	std::tm    local {};
+	localtime_s(&local, &wall);
+	char name[64];
+	std::snprintf(name, sizeof(name), "p60_%04d%02d%02d_%02d%02d%02d.txt", local.tm_year + 1900, local.tm_mon + 1,
+	              local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+	std::FILE* file  = std::fopen(name, "wb");
+	HANDLE     timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+	std::printf("NHL27P60: on=1 file=%s open=%d timer=%d\n", name, file != nullptr ? 1 : 0, timer != nullptr ? 1 : 0);
+	std::fflush(stdout);
+	if (file == nullptr || timer == nullptr) {
+		return;
+	}
+	// Above normal: it must not be descheduled while the execution thread is suspended.
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+	static std::array<uint64_t, 1024> stack; // 8 KiB, copied while the thread is suspended
+	static char                       line[1024];
+	std::vector<Module>               modules;
+	const auto                        exe          = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+	uint64_t                          exe_end      = 0;
+	HANDLE                            thread       = nullptr;
+	uint32_t                          thread_tid   = 0;
+	uint32_t                          seen_frame   = 0;
+	uint64_t                          samples      = 0;
+	uint64_t                          failed       = 0;
+	int64_t                           held_sum     = 0;
+	int64_t                           held_max     = 0;
+	int64_t                           next_flush   = 0;
+	int64_t                           next_modules = 0;
+	for (;;) {
+		LARGE_INTEGER due {};
+		due.QuadPart = -50'000; // 5 ms
+		if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) == 0) {
+			return;
+		}
+		WaitForSingleObject(timer, INFINITE);
+		const int64_t now = NowNs();
+		if (now >= next_modules) {
+			next_modules = now + 60'000'000'000;
+			modules      = ListModules();
+			for (const auto& module: modules) {
+				std::fprintf(file, "M %llx %llx %s\n", static_cast<unsigned long long>(module.begin),
+				             static_cast<unsigned long long>(module.end), module.name);
+				if (module.begin == exe) {
+					exe_end = module.end;
+				}
+			}
+		}
+		const uint32_t frame = g_p60_frame.load(std::memory_order_acquire);
+		if (frame - seen_frame > P60Frames / 2) {
+			seen_frame = frame - P60Frames / 2;
+		}
+		while (seen_frame != frame) {
+			seen_frame++;
+			const auto& entry = g_p60_frames[seen_frame % P60Frames];
+			std::fprintf(file, "F %u %.2f %d %lld\n", seen_frame,
+			             static_cast<double>(entry.dt.load(std::memory_order_relaxed)),
+			             entry.rate.load(std::memory_order_relaxed),
+			             static_cast<long long>(entry.wall_ms.load(std::memory_order_relaxed)));
+		}
+		if (now >= next_flush) {
+			next_flush = now + 1'000'000'000;
+			std::fprintf(file, "C %llu %llu %.1f %.1f\n", static_cast<unsigned long long>(samples),
+			             static_cast<unsigned long long>(failed), static_cast<double>(held_sum) / 1e3,
+			             static_cast<double>(held_max) / 1e3);
+			std::fflush(file);
+			samples  = 0;
+			failed   = 0;
+			held_sum = 0;
+			held_max = 0;
+		}
+		if (!Common::HitchWhy::InPlay()) {
+			continue;
+		}
+		const uint32_t tid = g_exec_tid.load(std::memory_order_relaxed);
+		if (tid != thread_tid) {
+			if (thread != nullptr) {
+				CloseHandle(thread);
+			}
+			thread     = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+			thread_tid = tid;
+		}
+		if (thread == nullptr) {
+			continue;
+		}
+		CONTEXT context {};
+		context.ContextFlags = CONTEXT_CONTROL;
+		SIZE_T        read   = 0;
+		bool          ok     = false;
+		const bool    busy   = g_op_start.load(std::memory_order_acquire) != 0;
+		const int64_t t0     = NowNs();
+		// Between suspend and resume only system calls: no lock, no allocation, no output.
+		if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+			if (GetThreadContext(thread, &context) != 0) {
+				ok = true;
+				for (size_t bytes = sizeof(stack); bytes >= 1024; bytes /= 2) {
+					if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(context.Rsp), stack.data(), bytes,
+					                      &read) != 0) {
+						break;
+					}
+					read = 0;
+				}
+			}
+			ResumeThread(thread);
+		}
+		const int64_t held = NowNs() - t0;
+		held_sum += held;
+		held_max = std::max(held_max, held);
+		samples++;
+		if (!ok) {
+			failed++;
+			continue;
+		}
+		int used = std::snprintf(line, sizeof(line), "S %u %d %.0f %llx|", frame, busy ? 1 : 0,
+		                         static_cast<double>(held) / 1e3, static_cast<unsigned long long>(context.Rip));
+		// Only callers inside the emulator: return addresses found on the stack (a guess, old values
+		// can look like callers).
+		int frames = 0;
+		for (size_t i = 0; i < read / 8 && frames < 20; i++) {
+			const uint64_t value = stack[i];
+			if (value < exe + 0x1000 || value >= exe_end || !FollowsCall(value)) {
+				continue;
+			}
+			used += std::snprintf(line + used, sizeof(line) - static_cast<size_t>(used), " %llx",
+			                      static_cast<unsigned long long>(value - exe));
+			frames++;
+		}
+		std::fprintf(file, "%s\n", line);
+	}
+}
+
+#endif // _WIN32
+
 } // namespace
+
+void P60NoteFrame(float dt_ms) {
+	if (!P60Enabled()) {
+		return;
+	}
+	const uint32_t frame = g_p60_frame.load(std::memory_order_relaxed) + 1;
+	auto&          entry = g_p60_frames[frame % P60Frames];
+	entry.dt.store(dt_ms, std::memory_order_relaxed);
+	entry.rate.store(Common::HitchWhy::Rate(), std::memory_order_relaxed);
+	entry.wall_ms.store(
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count(),
+	    std::memory_order_relaxed);
+	g_p60_frame.store(frame, std::memory_order_release);
+}
 
 void D2iSetOperation(int queue, uint64_t sequence, uint64_t op_kind) {
 	g_queue.store(queue, std::memory_order_relaxed);
@@ -466,6 +643,10 @@ uint64_t D2iCurrentSequence() {
 void D2iStartStallWatch() {
 #if defined(_WIN32)
 	g_exec_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+	static std::atomic<bool> p60_started {false};
+	if (P60Enabled() && !p60_started.exchange(true)) {
+		std::thread(P60Loop).detach();
+	}
 	if (!Enabled() || g_started.exchange(true)) {
 		return;
 	}

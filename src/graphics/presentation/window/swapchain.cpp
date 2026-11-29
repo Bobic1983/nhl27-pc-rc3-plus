@@ -1,4 +1,5 @@
 #include "common/eventTrace.h"
+#include "graphics/guest_gpu/d2iDiag.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -1149,6 +1150,7 @@ static void TrackPresentInterval() {
 	if (dt > 40.0f) {
 		std::fflush(stdout);
 	}
+	P60NoteFrame(dt); // P60 (KYTY_NHL_P60=1)
 	GpuTimingArm(dt, static_cast<double>(SDL_GetTicks()) / 1000.0); // D2b (KYTY_PERF_GPU_TIMING=3)
 	if (now - window_begin < std::chrono::seconds(5)) {
 		return;
