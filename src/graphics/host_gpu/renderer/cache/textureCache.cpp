@@ -416,7 +416,7 @@ static bool Enabled() {
 	static const bool on = [] {
 		const char* v       = std::getenv("KYTY_NHL_K3");
 		const bool  enabled = v == nullptr || v[0] != '0';
-		std::printf("NHL27K3: on=%d\n", enabled ? 1 : 0);
+		std::printf("NHL27K3: rev=b on=%d\n", enabled ? 1 : 0);
 		return enabled;
 	}();
 	return on;
@@ -436,7 +436,7 @@ static int64_t Take() {
 		second    = ms / 1000;
 		in_second = 0;
 	}
-	if (total >= 120000 || in_second >= 150) {
+	if (total >= 400000 || in_second >= 400) {
 		return -1;
 	}
 	in_second++;
@@ -1462,6 +1462,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			// Experiment: the old image was never GPU-written, so its contents are not
 			// authoritative. Populate the replacement from guest memory instead of copying.
 			copy_path = "guest_upload";
+			if (K3::Enabled() && K3::Big(replacement.info)) K3::Line("mark_depthreplace", replacement, 0);
 			replacement.MarkBufferModified();
 			AliasLogOnce(AliasAction::DepthInitFromGuest, cached.info.data.address,
 			             cached.info.data.size, vk::to_string(requested.pixel_format).c_str());
@@ -1540,6 +1541,7 @@ bool Publish(TextureCache& cache, Image& image) {
 	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
+	if (K3::Enabled() && K3::Big(image.info)) K3::Line("mark_bcalias1", image, 0);
 	image.MarkBufferModified();
 	return true;
 }
@@ -1557,6 +1559,7 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 			return;
 		}
 		if (merged) {
+			if (K3::Enabled() && K3::Big((*merged).info)) K3::Line("mark_bcalias2", (*merged), 0);
 			merged->MarkBufferModified();
 		}
 	}
@@ -1720,7 +1723,6 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		            vk::to_string(cached.info.pixel_format).c_str(),
 		            (requested.data.address >= cached.info.data.address && safe_to_delete) ? 1 : 0);
 	}
-	K3::Pair("fallthrough", requested, cached.info, cached.IsGpuModified());
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
 		FreeImage(cached_id);
 	}
@@ -2421,6 +2423,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {
+				if (K3::Enabled() && K3::Big(inserted.info)) K3::Line("mark_insert", inserted, 0);
 				inserted.MarkBufferModified();
 			} else if (AliasWritebackEnabled()) {
 				// Experiment: a fresh image must not stay uninitialized; upload guest memory.
@@ -3132,8 +3135,10 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 				            static_cast<unsigned long long>(image.info.data.size));
 				std::fflush(stdout);
 			}
+			if (K3::Enabled() && K3::Big(image.info)) K3::Line("drop_shaderwrite", image, static_cast<int>(size));
 			image.ClearGpuModified();
 		}
+		if (K3::Enabled() && K3::Big(image.info)) K3::Line("mark_shaderwrite", image, static_cast<int>(size));
 		image.MarkBufferModified();
 	}
 }
@@ -3188,6 +3193,7 @@ void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size) {
 			continue;
 		}
 		image.ClearGpuModified();
+		if (K3::Enabled() && K3::Big(image.info)) K3::Line("mark_cpwrite", image, static_cast<int>(size));
 		image.MarkBufferModified();
 	}
 }
