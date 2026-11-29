@@ -958,6 +958,33 @@ static void LogDepthAliasBinds(uint64_t seq, std::span<PreparedBindings* const> 
 	}
 }
 
+// K6 (29.11.2026, probe, KYTY_NHL_K6=0 = off): an HTile clear takes DB_DEPTH_CLEAR at the moment the target is
+// bound. For NHL 27's player card that is sometimes 1.0 (left by another pass) although the pass tests
+// GreaterOrEqual (reverse Z): every draw is rejected and the G-buffer keeps old memory. Use 0.0 there.
+[[gnu::noinline]] static void FixReverseZClear(CommandBuffer& buffer, RenderDepthInfo& depth) {
+	static const bool enabled = [] {
+		const char* v  = std::getenv("KYTY_NHL_K6");
+		const bool  on = v == nullptr || v[0] != '0';
+		std::printf("NHL27K6: on=%d\n", on ? 1 : 0);
+		return on;
+	}();
+	const auto& control = buffer.GetRegisters().GetDepthControl();
+	const auto& extent  = depth.desc.info.extent;
+	if (!enabled || depth.depth_clear_value != 1.0f || !control.z_enable || !control.z_write_enable ||
+	    (control.zfunc != 4 && control.zfunc != 6) || extent.width != 3840 || extent.height != 2160) {
+		return;
+	}
+	depth.depth_clear_value  = 0.0f;
+	static uint64_t count = 0;
+	if (count++ % 300 == 0) {
+		std::printf("NHL27K6: reverse-Z clear 1.0 -> 0.0 n=%llu addr=0x%llx zfunc=%u\n",
+		            static_cast<unsigned long long>(count),
+		            static_cast<unsigned long long>(depth.desc.info.data.address),
+		            static_cast<unsigned>(control.zfunc));
+		std::fflush(stdout);
+	}
+}
+
 RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
                                                  uint32_t color_count, RenderDepthInfo& depth,
                                                  vk::ImageAspectFlags& feedback_aspects,
@@ -1102,6 +1129,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			cache.K4NoteAcquire(depth.image_id, depth.desc, meta_clear, depth.depth_clear_enable,
 			                    depth.depth_clear_value,
 			                    static_cast<uint32_t>(buffer.GetRegisters().GetDepthControl().zfunc));
+			if (meta_clear && !depth.depth_clear_enable) {
+				FixReverseZClear(buffer, depth);
+			}
 			depth.load_clear_aspects = {};
 			if (depth.depth_clear_enable || meta_clear)
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
