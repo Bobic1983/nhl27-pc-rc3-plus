@@ -34,9 +34,9 @@ std::atomic<bool> g_active {false};
 
 namespace {
 
-constexpr uint32_t   kMaxImages       = 400;
+constexpr uint32_t   kMaxImages       = 2000;
 constexpr uint32_t   kMinSize         = 8;
-constexpr uint64_t   kMaxPendingBytes = 3ull << 30u;
+constexpr uint64_t   kMaxPendingBytes = 12ull << 30u;
 
 struct Target {
 	vk::Image            image = nullptr;
@@ -960,7 +960,7 @@ void RecordReadback(GraphicContext& gfx, const CommandRecorder& cmd, const Targe
 	}
 	if (g_images >= kMaxImages) {
 		if (g_images == kMaxImages) {
-			g_log += "IMG cap reached (400 images), further images skipped\n";
+			g_log += "IMG cap reached, further images skipped\n";
 			g_images++;
 		}
 		return;
