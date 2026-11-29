@@ -416,62 +416,86 @@ static bool Enabled() {
 	static const bool on = [] {
 		const char* v       = std::getenv("KYTY_NHL_K3");
 		const bool  enabled = v == nullptr || v[0] != '0';
-		std::printf("NHL27K3: rev=b on=%d\n", enabled ? 1 : 0);
+		std::printf("NHL27K3: rev=c on=%d\n", enabled ? 1 : 0);
 		return enabled;
 	}();
 	return on;
 }
 static bool Big(const ImageInfo& i) { return i.extent.width >= 400 && i.extent.height >= 200; }
-// UTC milliseconds of the day (screenshot names are local time), or -1 without budget.
-static int64_t Take() {
-	static std::mutex mutex;
-	static int64_t    second    = 0;
-	static uint32_t   in_second = 0;
-	static uint32_t   total     = 0;
+// K3c: events are counted per second and signature and printed as ONE line per second, so the log
+// cannot run dry. At most 250 signatures per second; the rest is counted in "over".
+struct Entry {
+	const char* what = nullptr;
+	vk::Format  format {};
+	uint32_t    width = 0, height = 0, flags = 0;
+	int         extra = 0;
+	uint32_t    count = 0;
+	uint64_t    address = 0;
+};
+static void Add(const char* what, vk::Format format, uint32_t width, uint32_t height, uint32_t flags, int extra,
+                uint64_t address) {
+	static std::mutex                          mutex;
+	static std::unordered_map<uint64_t, Entry> map;
+	static int64_t                             second = 0;
+	static uint64_t                            events = 0, over = 0;
 	const std::lock_guard lock(mutex);
-	const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-	                       std::chrono::system_clock::now().time_since_epoch())
-	                       .count();
-	if (ms / 1000 != second) {
-		second    = ms / 1000;
-		in_second = 0;
+	const int64_t now =
+	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+	if (now != second) {
+		if (second != 0) {
+			const auto  day = second % 86400;
+			std::string line;
+			line.reserve(16384);
+			char part[192];
+			for (const auto& [key, e]: map) {
+				std::snprintf(part, sizeof(part), " %s|%s|%ux%u|%x|%d|%llx=%u", e.what, vk::to_string(e.format).c_str(),
+				              e.width, e.height, e.flags, e.extra, static_cast<unsigned long long>(e.address), e.count);
+				line += part;
+			}
+			std::printf("NHL27K3C utc=%02d:%02d:%02d events=%llu sigs=%zu over=%llu%s\n", static_cast<int>(day / 3600),
+			            static_cast<int>(day / 60 % 60), static_cast<int>(day % 60),
+			            static_cast<unsigned long long>(events), map.size(), static_cast<unsigned long long>(over),
+			            line.c_str());
+		}
+		second = now;
+		events = over = 0;
+		map.clear();
 	}
-	if (total >= 400000 || in_second >= 400) {
-		return -1;
+	events++;
+	const uint32_t cls = extra < 4 ? static_cast<uint32_t>(extra) : extra <= 8 ? 10u : extra <= 65536 ? 11u : 12u;
+	uint64_t       key = reinterpret_cast<uintptr_t>(what);
+	for (const uint64_t v: {static_cast<uint64_t>(format), static_cast<uint64_t>(width), static_cast<uint64_t>(height),
+	                        static_cast<uint64_t>(flags), static_cast<uint64_t>(cls)}) {
+		key = (key ^ v) * 0x9E3779B97F4A7C15ull;
+		key ^= key >> 29u;
 	}
-	in_second++;
-	total++;
-	return ms % 86400000;
-}
-static void Line(const char* what, const Image& image, int extra) {
-	const int64_t ms = Take();
-	if (ms < 0) {
+	if (const auto it = map.find(key); it != map.end()) {
+		it->second.count++;
 		return;
 	}
-	std::printf("NHL27K3 utcms=%lld %s addr=0x%llx size=0x%llx fmt=%s %ux%u tile=%u comp=%d src=%u gpu=%d buf=%d "
-	            "cpu=%d maybe=%d rt=%d st=%d x=%d\n",
-	            static_cast<long long>(ms), what, static_cast<unsigned long long>(image.info.data.address),
-	            static_cast<unsigned long long>(image.info.data.size), vk::to_string(image.info.pixel_format).c_str(),
-	            image.info.extent.width, image.info.extent.height, static_cast<uint32_t>(image.info.tile_mode),
-	            image.info.metadata.compression != VideoOutCompression::Uncompressed ? 1 : 0,
-	            static_cast<uint32_t>(image.k3_src), image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
-	            image.IsDefinitelyCpuDirty() ? 1 : 0, image.IsMaybeCpuDirty() ? 1 : 0,
-	            image.usage.render_target ? 1 : 0, image.usage.storage ? 1 : 0, extra);
+	if (map.size() >= 250) {
+		over++;
+		return;
+	}
+	map.emplace(key, Entry {what, format, width, height, flags, static_cast<int>(cls), 1, address});
 }
-static void Pair(const char* what, const ImageInfo& req, const ImageInfo& old, bool gpu) {
+// flags (hex): 1 gpu, 2 buffer, 4 cpu, 8 maybe, 10 render target, 20 storage, 40 compressed, src << 8.
+static void Line(const char* what, const Image& image, int extra) {
+	const uint32_t flags =
+	    (image.IsGpuModified() ? 1u : 0u) | (image.IsBufferModified() ? 2u : 0u) |
+	    (image.IsDefinitelyCpuDirty() ? 4u : 0u) | (image.IsMaybeCpuDirty() ? 8u : 0u) |
+	    (image.usage.render_target ? 16u : 0u) | (image.usage.storage ? 32u : 0u) |
+	    (image.info.metadata.compression != VideoOutCompression::Uncompressed ? 64u : 0u) |
+	    (static_cast<uint32_t>(image.k3_src) << 8u);
+	Add(what, image.info.pixel_format, image.info.extent.width, image.info.extent.height, flags, extra,
+	    image.info.data.address);
+}
+static void Pair(const char* what, const ImageInfo& req, const ImageInfo& /*old*/, bool gpu) {
 	if (!Enabled() || !Big(req)) {
 		return;
 	}
-	const int64_t ms = Take();
-	if (ms < 0) {
-		return;
-	}
-	std::printf("NHL27K3 utcms=%lld %s new=0x%llx+0x%llx %s %ux%u old=0x%llx+0x%llx %s %ux%u old_gpu=%d\n",
-	            static_cast<long long>(ms), what, static_cast<unsigned long long>(req.data.address),
-	            static_cast<unsigned long long>(req.data.size), vk::to_string(req.pixel_format).c_str(),
-	            req.extent.width, req.extent.height, static_cast<unsigned long long>(old.data.address),
-	            static_cast<unsigned long long>(old.data.size), vk::to_string(old.pixel_format).c_str(),
-	            old.extent.width, old.extent.height, gpu ? 1 : 0);
+	Add(what, req.pixel_format, req.extent.width, req.extent.height, (gpu ? 1u : 0u), 0,
+	    req.data.address);
 }
 // A sampled image that was never uploaded, copied to or written by the GPU and has nothing pending.
 static void Sampled(Image& image) {
@@ -1723,6 +1747,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		            vk::to_string(cached.info.pixel_format).c_str(),
 		            (requested.data.address >= cached.info.data.address && safe_to_delete) ? 1 : 0);
 	}
+	K3::Pair("fallthrough", requested, cached.info, cached.IsGpuModified());
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
 		FreeImage(cached_id);
 	}
