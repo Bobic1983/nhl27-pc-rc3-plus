@@ -120,7 +120,10 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	void               MarkGpuModified() noexcept {
+		m_gpu_modified = true;
+		k3_src |= 2;
+	}
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
@@ -163,6 +166,7 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
+	uint8_t          k3_src         = 0; // K3 diagnostic: 1 upload, 2 GPU write, 4 copy, 8 reported
 	// A large linear image: the guest reads it back as soon as a label says it is drawn.
 	bool             download_still = false;
 	mutable uint32_t query_epoch    = 0;

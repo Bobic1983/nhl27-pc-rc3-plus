@@ -410,6 +410,82 @@ static void MaybeWindow() {
 }
 } // namespace D2m
 
+// K3 (29.11.2026): diagnostic for the broken player card, no behaviour change. KYTY_NHL_K3=0 = off.
+namespace K3 {
+static bool Enabled() {
+	static const bool on = [] {
+		const char* v       = std::getenv("KYTY_NHL_K3");
+		const bool  enabled = v == nullptr || v[0] != '0';
+		std::printf("NHL27K3: on=%d\n", enabled ? 1 : 0);
+		return enabled;
+	}();
+	return on;
+}
+static bool Big(const ImageInfo& i) { return i.extent.width >= 400 && i.extent.height >= 200; }
+// UTC milliseconds of the day (screenshot names are local time), or -1 without budget.
+static int64_t Take() {
+	static std::mutex mutex;
+	static int64_t    second    = 0;
+	static uint32_t   in_second = 0;
+	static uint32_t   total     = 0;
+	const std::lock_guard lock(mutex);
+	const int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                       std::chrono::system_clock::now().time_since_epoch())
+	                       .count();
+	if (ms / 1000 != second) {
+		second    = ms / 1000;
+		in_second = 0;
+	}
+	if (total >= 120000 || in_second >= 150) {
+		return -1;
+	}
+	in_second++;
+	total++;
+	return ms % 86400000;
+}
+static void Line(const char* what, const Image& image, int extra) {
+	const int64_t ms = Take();
+	if (ms < 0) {
+		return;
+	}
+	std::printf("NHL27K3 utcms=%lld %s addr=0x%llx size=0x%llx fmt=%s %ux%u tile=%u comp=%d src=%u gpu=%d buf=%d "
+	            "cpu=%d maybe=%d rt=%d st=%d x=%d\n",
+	            static_cast<long long>(ms), what, static_cast<unsigned long long>(image.info.data.address),
+	            static_cast<unsigned long long>(image.info.data.size), vk::to_string(image.info.pixel_format).c_str(),
+	            image.info.extent.width, image.info.extent.height, static_cast<uint32_t>(image.info.tile_mode),
+	            image.info.metadata.compression != VideoOutCompression::Uncompressed ? 1 : 0,
+	            static_cast<uint32_t>(image.k3_src), image.IsGpuModified() ? 1 : 0, image.IsBufferModified() ? 1 : 0,
+	            image.IsDefinitelyCpuDirty() ? 1 : 0, image.IsMaybeCpuDirty() ? 1 : 0,
+	            image.usage.render_target ? 1 : 0, image.usage.storage ? 1 : 0, extra);
+}
+static void Pair(const char* what, const ImageInfo& req, const ImageInfo& old, bool gpu) {
+	if (!Enabled() || !Big(req)) {
+		return;
+	}
+	const int64_t ms = Take();
+	if (ms < 0) {
+		return;
+	}
+	std::printf("NHL27K3 utcms=%lld %s new=0x%llx+0x%llx %s %ux%u old=0x%llx+0x%llx %s %ux%u old_gpu=%d\n",
+	            static_cast<long long>(ms), what, static_cast<unsigned long long>(req.data.address),
+	            static_cast<unsigned long long>(req.data.size), vk::to_string(req.pixel_format).c_str(),
+	            req.extent.width, req.extent.height, static_cast<unsigned long long>(old.data.address),
+	            static_cast<unsigned long long>(old.data.size), vk::to_string(old.pixel_format).c_str(),
+	            old.extent.width, old.extent.height, gpu ? 1 : 0);
+}
+// A sampled image that was never uploaded, copied to or written by the GPU and has nothing pending.
+static void Sampled(Image& image) {
+	if (!Enabled() || image.k3_src != 0 || !Big(image.info)) {
+		return;
+	}
+	if (image.IsGpuModified() || image.IsBufferModified() || image.IsCpuDirty()) {
+		return;
+	}
+	Line("uninit", image, 0);
+	image.k3_src |= 8;
+}
+} // namespace K3
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	BufferCache::PerfCount(BufferCache::PerfEvent::ImageInsert);
 	if (D2m::Enabled()) {
@@ -1174,8 +1250,14 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	if (source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
 	}
+	const bool k3_dirty = destination.IsCpuDirty();
 	PrepareImageCopy(destination);
 	if (source.IsBufferModified()) {
+		// x: 1 = the destination was dirty and is now credited as clean (g2), 2 = same range.
+		if (K3::Enabled() && K3::Big(destination.info)) {
+			K3::Line("copyskip", destination,
+			         (k3_dirty ? 1 : 0) + (source.info.data == destination.info.data ? 2 : 0));
+		}
 		if (source.info.data == destination.info.data) {
 			destination.MarkBufferModified();
 		}
@@ -1204,6 +1286,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 	}
 	destination.ClearBufferModified();
+	destination.k3_src |= 4;
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -1219,6 +1302,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 		EXIT("TextureCache: invalid mip-copy ownership or sample count\n");
 	}
 	destination.CopyMip(source, mip, layer);
+	destination.k3_src |= 4;
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
 	}
@@ -1529,6 +1613,16 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 			}
 			return {merged_id};
 		}
+		if (K3::Enabled() && requested.resources.levels != cached.info.resources.levels) {
+			const auto levels = std::min(requested.resources.levels, cached.info.resources.levels);
+			if (!std::equal(requested.mip_layout.begin(), requested.mip_layout.begin() + levels,
+			                cached.info.mip_layout.begin(), [](const ImageMipInfo& a, const ImageMipInfo& b) {
+				                return a.offset == b.offset && a.size == b.size && a.tail_x == b.tail_x &&
+				                       a.tail_y == b.tail_y;
+			                })) {
+				K3::Pair("mipdiff", requested, cached.info, cached.IsGpuModified());
+			}
+		}
 		if (requested.GetColorTransform() != cached.info.GetColorTransform()) {
 			return {ExpandImage(requested, cached_id)};
 		}
@@ -1626,6 +1720,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		            vk::to_string(cached.info.pixel_format).c_str(),
 		            (requested.data.address >= cached.info.data.address && safe_to_delete) ? 1 : 0);
 	}
+	K3::Pair("fallthrough", requested, cached.info, cached.IsGpuModified());
 	if (requested.data.address >= cached.info.data.address && safe_to_delete) {
 		FreeImage(cached_id);
 	}
@@ -1750,6 +1845,11 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	if (upload) {
+		// x=1: the upload replaces content the GPU rendered.
+		if (K3::Enabled() && K3::Big(image.info)) {
+			K3::Line("upload", image, image.IsGpuModified() ? 1 : 0);
+		}
+		image.k3_src |= 1;
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -2349,6 +2449,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		}
 		image.tick_accessed_last = m_scheduler.CurrentTick();
 		TouchImage(image);
+		if (desc.type == BindingType::Texture) {
+			K3::Sampled(image);
+		}
 	}
 	MaterializeColorClear(result, desc, metadata_base_layer);
 	if (desc.type == BindingType::VideoOut &&
@@ -2382,6 +2485,9 @@ ImageId TextureCache::FindImageHinted(ImageDesc& desc, bool exact_format, ImageI
 		{
 			std::scoped_lock lock {m_lock};
 			if (auto* image = m_slot_images.try_get(hint); image != nullptr && matches(*image)) {
+				if (desc.type == BindingType::Texture) {
+					K3::Sampled(*image);
+				}
 				image->tick_accessed_last = m_scheduler.CurrentTick();
 				TouchImage(*image);
 				hit = true;
