@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/spscQueue.h"
+#include "graphics/guest_gpu/nhl27Cnt.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
@@ -280,6 +281,7 @@ public:
 	}
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+		Nhl27Cnt::Add(Nhl27Cnt::Pipe);
 		if (bind_point == vk::PipelineBindPoint::eCompute) {
 			t_emu_last_compute_pipeline = EmuOpHandle(pipeline);
 		}
@@ -315,6 +317,7 @@ public:
 	}
 
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
+		Nhl27Cnt::Add(Nhl27Cnt::Dispatch);
 		EmuOpMark(*this, "op-dispatch", EmuOpExtent(x, y, z, 1), t_emu_last_compute_pipeline);
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
@@ -323,6 +326,7 @@ public:
 		m_stream->Record([=](vk::CommandBuffer c) { c.dispatch(x, y, z); });
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+		Nhl27Cnt::Add(Nhl27Cnt::DispatchIndirect);
 		EmuOpMark(*this, "op-dispatch-indirect", 0, t_emu_last_compute_pipeline);
 		if (m_stream == nullptr) {
 			m_direct.dispatchIndirect(buffer, offset);
@@ -332,6 +336,7 @@ public:
 	}
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::Draw);
 		if (m_stream == nullptr) {
 			m_direct.draw(vertex_count, instance_count, first_vertex, first_instance);
 			return;
@@ -342,6 +347,7 @@ public:
 	}
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
 	                 int32_t vertex_offset, uint32_t first_instance) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexed(index_count, instance_count, first_index, vertex_offset,
 			                     first_instance);
@@ -352,6 +358,7 @@ public:
 		});
 	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawMeshTasksEXT(x, y, z);
 			return;
@@ -360,6 +367,7 @@ public:
 	}
 	void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                  uint32_t stride) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::DrawIndirect);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirect(buffer, offset, count, stride);
 			return;
@@ -368,6 +376,7 @@ public:
 	}
 	void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t count,
 	                         uint32_t stride) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::DrawIndirect);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirect(buffer, offset, count, stride);
 			return;
@@ -377,6 +386,7 @@ public:
 	}
 	void drawIndirectCount(vk::Buffer buffer, vk::DeviceSize offset, vk::Buffer count_buffer,
 	                       vk::DeviceSize count_offset, uint32_t max_count, uint32_t stride) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::DrawIndirect);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_count, stride);
 			return;
@@ -388,6 +398,7 @@ public:
 	void drawIndexedIndirectCount(vk::Buffer buffer, vk::DeviceSize offset,
 	                              vk::Buffer count_buffer, vk::DeviceSize count_offset,
 	                              uint32_t max_count, uint32_t stride) const {
+		Nhl27Cnt::AddDraw(Nhl27Cnt::DrawIndirect);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset, max_count,
 			                                  stride);
@@ -468,6 +479,7 @@ public:
 	}
 	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                uint32_t value) const {
+		Nhl27Cnt::Add(Nhl27Cnt::Copy);
 		EmuOpMark(*this, "op-fill-buffer", size, EmuOpHandle(buffer));
 		if (m_stream == nullptr) {
 			m_direct.fillBuffer(buffer, offset, size, value);

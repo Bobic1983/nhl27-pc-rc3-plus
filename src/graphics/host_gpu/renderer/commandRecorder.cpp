@@ -75,6 +75,7 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
                                       const vk::MemoryBarrier* memory, uint32_t buffer_count,
                                       const vk::BufferMemoryBarrier* buffers,
                                       uint32_t image_count, const vk::ImageMemoryBarrier* images) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Barrier);
 	EmuOpMark(*this, "op-barrier",
 	          static_cast<uint64_t>(image_count) | (static_cast<uint64_t>(buffer_count) << 16u) |
 	              (static_cast<uint64_t>(memory_count) << 32u),
@@ -100,6 +101,7 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 }
 
 void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Barrier);
 	EmuOpMark(*this, "op-barrier2",
 	          static_cast<uint64_t>(dependency.imageMemoryBarrierCount) |
 	              (static_cast<uint64_t>(dependency.bufferMemoryBarrierCount) << 16u) |
@@ -133,6 +135,7 @@ void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
                                          uint32_t set_count, const vk::DescriptorSet* sets,
                                          uint32_t        dynamic_count,
                                          const uint32_t* dynamic_offsets) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Desc);
 	if (m_stream == nullptr) {
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, set_count, sets, dynamic_count,
 		                            dynamic_offsets);
@@ -152,6 +155,7 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
                                            vk::PipelineLayout layout, uint32_t set,
                                            uint32_t                      write_count,
                                            const vk::WriteDescriptorSet* writes) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Desc);
 	if (m_stream == nullptr) {
 		m_direct.pushDescriptorSetKHR(bind_point, layout, set, write_count, writes);
 		return;
@@ -192,6 +196,7 @@ void CommandRecorder::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point,
 
 void CommandRecorder::updateBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
                                    const void* data) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-update-buffer", size, EmuOpHandle(buffer));
 	if (m_stream == nullptr) {
 		m_direct.updateBuffer(buffer, offset, size, data);
@@ -205,6 +210,7 @@ void CommandRecorder::updateBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk:
 
 void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages,
                                     uint32_t offset, uint32_t size, const void* values) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Const);
 	if (m_stream == nullptr) {
 		m_direct.pushConstants(layout, stages, offset, size, values);
 		return;
@@ -217,6 +223,7 @@ void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFl
 }
 
 void CommandRecorder::beginRendering(const vk::RenderingInfo& rendering) const {
+	Nhl27Cnt::BeginPass(rendering.renderArea.extent.width, rendering.renderArea.extent.height);
 	if (g_emu_op_armed.load(std::memory_order_relaxed)) {
 		// a = render area and layers, color attachment count in the top bits; b = first view.
 		uint32_t clears = 0;
@@ -274,6 +281,7 @@ void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
 
 void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
                                  const vk::BufferCopy* regions) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	if (g_emu_op_armed.load(std::memory_order_relaxed)) {
 		uint64_t bytes = 0;
 		for (uint32_t i = 0; i < count; i++) {
@@ -294,6 +302,7 @@ void CommandRecorder::copyBuffer(vk::Buffer source, vk::Buffer destination, uint
 void CommandRecorder::copyImage(vk::Image source, vk::ImageLayout source_layout,
                                 vk::Image destination, vk::ImageLayout destination_layout,
                                 uint32_t count, const vk::ImageCopy* regions) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-copy-image",
 	          count != 0 ? EmuOpExtent(regions[0].extent.width, regions[0].extent.height, regions[0].extent.depth, count) : 0,
 	          EmuOpHandle(destination));
@@ -312,6 +321,7 @@ void CommandRecorder::copyImage(vk::Image source, vk::ImageLayout source_layout,
 void CommandRecorder::resolveImage(vk::Image source, vk::ImageLayout source_layout,
                                    vk::Image destination, vk::ImageLayout destination_layout,
                                    uint32_t count, const vk::ImageResolve* regions) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-resolve-image",
 	          count != 0 ? EmuOpExtent(regions[0].extent.width, regions[0].extent.height, regions[0].extent.depth, count) : 0,
 	          EmuOpHandle(destination));
@@ -331,6 +341,7 @@ void CommandRecorder::blitImage(vk::Image source, vk::ImageLayout source_layout,
                                 vk::Image destination, vk::ImageLayout destination_layout,
                                 uint32_t count, const vk::ImageBlit* regions,
                                 vk::Filter filter) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-blit-image",
 	          count != 0 ? EmuOpExtent(static_cast<uint32_t>(regions[0].dstOffsets[1].x - regions[0].dstOffsets[0].x),
 	                                   static_cast<uint32_t>(regions[0].dstOffsets[1].y - regions[0].dstOffsets[0].y), 1, count)
@@ -351,6 +362,7 @@ void CommandRecorder::blitImage(vk::Image source, vk::ImageLayout source_layout,
 void CommandRecorder::copyImageToBuffer(vk::Image source, vk::ImageLayout source_layout,
                                         vk::Buffer destination, uint32_t count,
                                         const vk::BufferImageCopy* regions) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-image-to-buffer",
 	          count != 0 ? EmuOpExtent(regions[0].imageExtent.width, regions[0].imageExtent.height, regions[0].imageExtent.depth,
 	                                   count)
@@ -370,6 +382,7 @@ void CommandRecorder::copyImageToBuffer(vk::Image source, vk::ImageLayout source
 void CommandRecorder::copyBufferToImage(vk::Buffer source, vk::Image destination,
                                         vk::ImageLayout destination_layout, uint32_t count,
                                         const vk::BufferImageCopy* regions) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-buffer-to-image",
 	          count != 0 ? EmuOpExtent(regions[0].imageExtent.width, regions[0].imageExtent.height, regions[0].imageExtent.depth,
 	                                   count)
@@ -389,6 +402,7 @@ void CommandRecorder::copyBufferToImage(vk::Buffer source, vk::Image destination
 void CommandRecorder::clearColorImage(vk::Image image, vk::ImageLayout layout,
                                       const vk::ClearColorValue* color, uint32_t range_count,
                                       const vk::ImageSubresourceRange* ranges) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-clear-color", range_count, EmuOpHandle(image));
 	if (m_stream == nullptr) {
 		m_direct.clearColorImage(image, layout, color, range_count, ranges);
@@ -423,6 +437,7 @@ void CommandRecorder::clearDepthStencilImage(vk::Image image, vk::ImageLayout la
                                              const vk::ClearDepthStencilValue* value,
                                              uint32_t                          range_count,
                                              const vk::ImageSubresourceRange*  ranges) const {
+	Nhl27Cnt::Add(Nhl27Cnt::Copy);
 	EmuOpMark(*this, "op-clear-depth", range_count, EmuOpHandle(image));
 	if (m_stream == nullptr) {
 		m_direct.clearDepthStencilImage(image, layout, value, range_count, ranges);

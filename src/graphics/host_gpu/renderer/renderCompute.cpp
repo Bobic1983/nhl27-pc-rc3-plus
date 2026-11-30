@@ -1567,6 +1567,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 						if ((x | y | z) != 0u) {
 							ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 						}
+						Nhl27Cnt::Add(Nhl27Cnt::Dispatch);
 						vk_buffer.RecordExternal([x, y, z](vk::CommandBuffer c) {
 							c.dispatchBase(x, y, z, 1, 1, 1);
 						});

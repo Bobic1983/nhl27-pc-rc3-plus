@@ -3,6 +3,7 @@
 #include "common/eventTrace.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/d2iDiag.h"
+#include "graphics/guest_gpu/nhl27Cnt.h"
 #include "graphics/guest_gpu/d2jDiag.h"
 #include "graphics/host_gpu/renderer/bindEpoch.h"
 
@@ -1002,6 +1003,7 @@ void GuestGpu::ExecutionThread() {
 			slot->state.store(0, std::memory_order_release);
 			operation->draw_slot = nullptr;
 		}
+		Nhl27Cnt::AddOp(static_cast<uint32_t>(operation->kind)); // CNT
 		PageWriteSeq::SetOperation(operation->sequence);
 		// D2i diagnostics: guest queue and sequence of this operation (args history), and its start
 		// time for the stall watchdog (d2iStallWatch.cpp).
@@ -4108,6 +4110,7 @@ void CommandProcessor::Flip() {
 		    true);
 		g_scheduler_flush_sites[3].fetch_add(1, std::memory_order_relaxed);
 		GetScheduler().Flush();
+		Nhl27Cnt::Flip(); // CNT
 	}, GpuCallbackTag::Flip);
 }
 
@@ -4130,6 +4133,7 @@ void CommandProcessor::Flip(void* dst_gpu_addr, uint32_t value) {
 		    true);
 		g_scheduler_flush_sites[3].fetch_add(1, std::memory_order_relaxed);
 		GetScheduler().Flush();
+		Nhl27Cnt::Flip(); // CNT
 	}, GpuCallbackTag::Flip);
 	NoteGuestWrite(sequence, reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(value), &value);
 }
@@ -4165,6 +4169,7 @@ void CommandProcessor::FlipWithInterrupt(uint32_t eop_event_type, uint32_t cache
 		    true);
 		g_scheduler_flush_sites[3].fetch_add(1, std::memory_order_relaxed);
 		GetScheduler().Flush();
+		Nhl27Cnt::Flip(); // CNT
 	}, GpuCallbackTag::Flip);
 	NoteGuestWrite(sequence, reinterpret_cast<uint64_t>(dst_gpu_addr), sizeof(value), &value);
 }
@@ -4187,6 +4192,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); }, true);
 		g_scheduler_flush_sites[3].fetch_add(1, std::memory_order_relaxed);
 		GetScheduler().Flush();
+		Nhl27Cnt::Flip(); // CNT
 	}, GpuCallbackTag::Flip);
 }
 
