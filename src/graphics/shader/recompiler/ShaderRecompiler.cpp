@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -717,8 +718,49 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 
 } // namespace
 
+// PB1 (01.12.2026, probe, KYTY_NHL_PB1=0 = off): NHL 27 blends the in-focus hair of players and coaches after
+// upscaling, without a depth test, so it lands in front of the rink glass. The early composite (before the
+// glass) drops that hair with S_ANDN2_B64 s18, s18, vcc at pc 0x104. Subtract 0 instead: it draws all hair,
+// and renderDraw skips the late composite. Workaround, not the root cause.
+static std::atomic<bool> g_hair_early_active {false};
+
+bool HairEarlyActive() {
+	return g_hair_early_active.load(std::memory_order_acquire);
+}
+
+static std::span<const uint32_t> PatchHairEarly(std::span<const uint32_t> code,
+                                                const CompileOptions& options) {
+	if (options.shader_hash != 0x162ba4691a6114abull || options.stage != ShaderType::Pixel) {
+		return code;
+	}
+	static const bool enabled = [] {
+		const char* v = std::getenv("KYTY_NHL_PB1");
+		return v == nullptr || v[0] != '0';
+	}();
+	// The whole test: vcmp le/ge, and, andn2, branch.
+	constexpr std::array<uint32_t, 7> expected {0x7c0602f9u, 0x0686826bu, 0x7c0c026au, 0x87ea026au,
+	                                            0x8a926a12u, 0xbf8400a3u, 0xbefe0412u};
+	constexpr size_t first = 0xf4u / 4u;
+	const bool match = code.size() >= first + expected.size() &&
+	                   std::equal(expected.begin(), expected.end(), code.begin() + first);
+	std::printf("NHL27PB1: on=%d match=%d\n", enabled ? 1 : 0, match ? 1 : 0);
+	std::fflush(stdout);
+	if (!enabled || !match) {
+		return code;
+	}
+	// The hash identifies the code, so one copy serves every compile; decoded programs point into it.
+	static const std::vector<uint32_t> patched = [&] {
+		std::vector<uint32_t> copy(code.begin(), code.end());
+		copy[0x104u / 4u] = 0x8a928012u; // S_ANDN2_B64 s18, s18, 0
+		return copy;
+	}();
+	g_hair_early_active.store(true, std::memory_order_release);
+	return patched;
+}
+
 ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOptions& options) {
 	EXIT_IF(code.empty());
+	code = PatchHairEarly(code, options);
 	ShaderSource source;
 	if (!options.back_code.empty()) {
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);

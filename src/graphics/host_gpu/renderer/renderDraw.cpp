@@ -36,6 +36,7 @@
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/shader.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
@@ -2206,8 +2207,17 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		return list;
 	}();
 	const auto skipped_shader = std::find(skip_ps.begin(), skip_ps.end(), crumb_ps);
+	// PB1: the late hair composite is not needed once the early one draws all hair.
+	const bool skip_hair =
+	    crumb_ps == 0x52c250c031da2171ull && ShaderRecompiler::HairEarlyActive();
 	const bool skip_draw = skipped_shader != skip_ps.end();
-	if (skip_draw) {
+	if (skip_hair) {
+		static std::atomic<uint32_t> hair_skips {0};
+		if (hair_skips.fetch_add(1) < 4) {
+			std::printf("NHL27PB1: late hair composite skipped\n");
+			std::fflush(stdout);
+		}
+	} else if (skip_draw) {
 		static std::vector<std::atomic<uint32_t>> skipped(skip_ps.size());
 		if (skipped[static_cast<size_t>(skipped_shader - skip_ps.begin())].fetch_add(1) < 8) {
 			std::printf("NHL26DBG: skipping draw VS 0x%016llx PS 0x%016llx count=%u instances=%u "

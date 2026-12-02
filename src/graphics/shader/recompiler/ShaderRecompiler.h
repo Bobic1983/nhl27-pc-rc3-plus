@@ -72,6 +72,9 @@ struct ShaderSource {
 	std::vector<std::pair<uint64_t, uint64_t>> reads;
 };
 
+// PB1: true once the early hair composite was patched to draw all hair (see ShaderRecompiler.cpp).
+[[nodiscard]] bool HairEarlyActive();
+
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
