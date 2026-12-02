@@ -445,6 +445,29 @@ if(KYTY_ENABLE_XESS)
 	endif()
 endif()
 
+# DLSS frame generation through NVIDIA Streamline (experimental, KYTY_DLSSG=1 at run time). Headers
+# only: sl.interposer.dll is loaded with LoadLibrary, so a missing DLL cannot stop the exe. The signed
+# production DLLs from bin/x64 are installed next to it (NvLowLatencyVk.dll is not redistributable).
+option(KYTY_ENABLE_DLSSG "Build DLSS frame generation through Streamline (needs KYTY_ENABLE_DLSS and STREAMLINE_SDK_DIR)" OFF)
+set(STREAMLINE_SDK_DIR "" CACHE PATH "Path to the extracted NVIDIA Streamline SDK (2.14.x)")
+if(KYTY_ENABLE_DLSSG)
+	if(NOT KYTY_ENABLE_DLSS)
+		message(FATAL_ERROR "KYTY_ENABLE_DLSSG needs KYTY_ENABLE_DLSS (the depth and motion tags come with the DLSS pass)")
+	endif()
+	if(NOT EXISTS "${STREAMLINE_SDK_DIR}/include/sl.h" OR NOT EXISTS "${STREAMLINE_SDK_DIR}/bin/x64/sl.interposer.dll")
+		message(FATAL_ERROR "KYTY_ENABLE_DLSSG needs STREAMLINE_SDK_DIR pointing at an extracted Streamline SDK")
+	endif()
+	include_directories(SYSTEM "${STREAMLINE_SDK_DIR}/include")
+	add_compile_definitions(KYTY_ENABLE_DLSSG=1)
+	# Keep in step with FrameGen::RequiredDlls (frameGenPolicy.h).
+	foreach(kyty_sl_dll sl.interposer.dll sl.common.dll sl.dlss_g.dll nvngx_dlssg.dll sl.reflex.dll sl.pcl.dll)
+		install(FILES "${STREAMLINE_SDK_DIR}/bin/x64/${kyty_sl_dll}" DESTINATION .)
+	endforeach()
+	install(FILES "${STREAMLINE_SDK_DIR}/license.txt" DESTINATION licenses/Streamline)
+	install(FILES "${STREAMLINE_SDK_DIR}/bin/x64/nvngx_dlss.license.txt" DESTINATION licenses/Streamline
+	        RENAME nvngx_dlssg.license.txt)
+endif()
+
 # Linux system libraries. Threads is also needed on macOS by experiments_tests.
 if(LINUX OR APPLE)
 	find_package(Threads REQUIRED)
