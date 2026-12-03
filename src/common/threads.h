@@ -37,7 +37,12 @@ public:
 	// Current thread: raises its priority to "highest", and restricts it to one logical
 	// processor (when `logical_cpu` is not negative). No-ops where unsupported.
 	static void RaiseCurrentPriority();
-	static void PinCurrent(int logical_cpu);
+	// logical_cpu: the thread's ideal CPU. allowed_cpus: the CPUs it may run on (a bit for each), 0 = all.
+	// A CPU that the process may not use changes nothing. (GR2, port from Faceoff v0.50.)
+	static void PinCurrent(int logical_cpu, uint64_t allowed_cpus);
+	// GR2: the logical CPUs of the physical core that holds `logical_cpu` (a bit for each, group 0), as Windows
+	// reports them. Only the CPU itself when Windows does not say.
+	static uint64_t CoreMaskOf(int logical_cpu);
 
 	// Get current thread id
 	// Once a thread has finished, the id may be reused by another thread.

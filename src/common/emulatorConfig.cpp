@@ -256,13 +256,29 @@ void ConfigureGpuStageThread(GpuStageThread stage) {
 	if (high_priority) {
 		Common::Thread::RaiseCurrentPriority();
 	}
-	Common::Thread::PinCurrent(cpus[static_cast<uint32_t>(stage)]);
+	// GR2 (03.12.2026, port from Faceoff v0.50 984f7455/aabe6b05). Where a stage may run (KYTY_GPU_THREAD_PIN):
+	// core:  (default) the CPUs of its physical core. A stage leaves a CPU that another thread holds, and no stage comes
+	//        to the core of another one.
+	// hard:  one CPU, as before. A thread of a higher priority on that CPU stopped the whole pipeline (frames of 50 ms;
+	//        upstream with a program on that core: 1 % low 20.8 -> 51.7).
+	// ideal: any CPU, its own is a wish.
+	static const std::string_view pin = [] {
+		const char* value = std::getenv("KYTY_GPU_THREAD_PIN");
+		return std::string_view(value == nullptr ? "core" : value);
+	}();
+	const auto cpu     = cpus[static_cast<uint32_t>(stage)];
+	uint64_t   allowed = 0;
+	if (cpu >= 0 && cpu < 64 && pin != "ideal") {
+		allowed = pin == "core" ? Common::Thread::CoreMaskOf(cpu) : (uint64_t {1} << static_cast<uint32_t>(cpu));
+	}
+	Common::Thread::PinCurrent(cpu, allowed);
 	// For profilers that sample one thread (KytyPS5-tools/prof-stage.sh): which OS thread runs
 	// which stage.
 	static constexpr const char* Names[] = {"command-processor", "execution", "recording", "resolve",
 	                                        "host-copy", "dispatch-resolve", "draw-resolve"};
-	std::printf("NHL27STAGE: %s tid=%s cpu=%d\n", Names[static_cast<uint32_t>(stage)],
-	            Common::Thread::GetThreadId().c_str(), cpus[static_cast<uint32_t>(stage)]);
+	std::printf("NHL27STAGE: %s tid=%s cpu=%d pin=%.*s allowed=0x%llx\n", Names[static_cast<uint32_t>(stage)],
+	            Common::Thread::GetThreadId().c_str(), cpu, static_cast<int>(pin.size()), pin.data(),
+	            static_cast<unsigned long long>(allowed));
 	std::fflush(stdout);
 }
 

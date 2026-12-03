@@ -217,16 +217,56 @@ void Thread::RaiseCurrentPriority() {
 #endif
 }
 
-void Thread::PinCurrent(int logical_cpu) {
+void Thread::PinCurrent(int logical_cpu, uint64_t allowed_cpus) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (logical_cpu >= 0 && logical_cpu < 64) {
-		const auto mask = DWORD_PTR {1} << static_cast<uint32_t>(logical_cpu);
-		::SetThreadAffinityMask(::GetCurrentThread(), mask);
+		DWORD_PTR process_cpus = 0;
+		DWORD_PTR system_cpus  = 0;
+		if (::GetProcessAffinityMask(::GetCurrentProcess(), &process_cpus, &system_cpus) != 0 &&
+		    (process_cpus & (DWORD_PTR {1} << static_cast<uint32_t>(logical_cpu))) != 0 && (allowed_cpus & process_cpus) != 0) {
+			::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(allowed_cpus & process_cpus));
+		}
 		::SetThreadIdealProcessor(::GetCurrentThread(), static_cast<DWORD>(logical_cpu));
 	}
 #else
 	(void)logical_cpu;
+	(void)allowed_cpus;
 #endif
+}
+
+uint64_t Thread::CoreMaskOf(int logical_cpu) {
+	if (logical_cpu < 0 || logical_cpu >= 64) {
+		return 0;
+	}
+	const uint64_t self = uint64_t {1} << static_cast<uint32_t>(logical_cpu);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	DWORD bytes = 0;
+	::GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+	if (bytes == 0) {
+		return self;
+	}
+	std::string buffer(bytes, '\0');
+	auto*       info = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data());
+	if (::GetLogicalProcessorInformationEx(RelationProcessorCore, info, &bytes) == 0) {
+		return self;
+	}
+	for (DWORD offset = 0; offset < bytes;) {
+		const auto* entry = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+		if (entry->Relationship == RelationProcessorCore) {
+			for (WORD g = 0; g < entry->Processor.GroupCount; g++) {
+				const auto& group = entry->Processor.GroupMask[g];
+				if (group.Group == 0 && (static_cast<uint64_t>(group.Mask) & self) != 0) {
+					return static_cast<uint64_t>(group.Mask);
+				}
+			}
+		}
+		if (entry->Size == 0) {
+			break;
+		}
+		offset += entry->Size;
+	}
+#endif
+	return self;
 }
 
 void Thread::SleepMicro(uint32_t micros) {
