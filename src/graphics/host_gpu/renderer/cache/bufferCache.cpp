@@ -1848,6 +1848,31 @@ bool BufferCache::TryWriteLabel(uint64_t vaddr, const void* data, uint64_t size)
 	}
 	NoteLabel(LabelOk, vaddr);
 	DropGpuFills(vaddr, size);
+	// GR1 (03.12.2026, port from Faceoff v0.50 ff51e03d, KYTY_NHL_GR1=0 = off): a label on a page without GPU-written
+	// bytes counts as a CPU write: the next use of the page uploads it. NHL 27 writes about 200 labels a frame into GPU
+	// buffers; a copy for each of them ended the render pass and stopped the GPU twice (two full barriers). Upstream
+	// measured GPU time in play 7.8 -> 6.7 ms, execution thread 8.8 -> 8.1 ms. Log: NHL27GR1.
+	static const bool lazy = [] {
+		const char* value = std::getenv("KYTY_NHL_GR1");
+		const bool  on    = value == nullptr || value[0] != '0';
+		std::printf("NHL27GR1: on=%d\n", on ? 1 : 0);
+		std::fflush(stdout);
+		return on;
+	}();
+	static std::atomic<uint64_t> gr1_lazy {0};
+	static std::atomic<uint64_t> gr1_copy {0};
+	if (lazy && (vaddr >> 12u) == ((vaddr + size - 1) >> 12u) && !HasGpuDirtyBytes(vaddr, size) &&
+	    m_memory_tracker.TryTakeOrderedWrite(vaddr, size)) {
+		TouchBuffer(buffer);
+		const auto n = gr1_lazy.fetch_add(1, std::memory_order_relaxed) + 1;
+		if ((n & 0x3ffffu) == 0) {
+			std::printf("NHL27GR1: lazy=%llu copy=%llu\n", static_cast<unsigned long long>(n),
+			            static_cast<unsigned long long>(gr1_copy.load(std::memory_order_relaxed)));
+			std::fflush(stdout);
+		}
+		return true;
+	}
+	gr1_copy.fetch_add(1, std::memory_order_relaxed);
 	// Keep the GPU copy coherent so a later download cannot restore an old label.
 	// Other GPU-owned bytes on the page are untouched and remain tracked as dirty.
 	WriteDataBuffer(buffer, vaddr, data, size);
