@@ -20,8 +20,13 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -59,7 +64,137 @@ bool SameCreateInfo(const vk::ImageCreateInfo& a, const vk::ImageCreateInfo& b) 
 	       a.samples == b.samples && a.usage == b.usage;
 }
 
+// GR4 (port of Faceoff v0.50 984f7455): vmaDestroyBuffer / vmaDestroyImage on a helper thread. Giving a large block back to
+// the driver takes milliseconds, and the draw thread does many of them at a scene change. KYTY_FREE_THREAD=0: as before.
+bool FreeThreadOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_FREE_THREAD");
+		const bool  r     = value == nullptr || value[0] != '0';
+		std::printf("NHL27GR4: on=%d\n", r ? 1 : 0);
+		std::fflush(stdout);
+		return r;
+	}();
+	return on;
+}
+
+// The helper thread of DestroyBufferLater / DestroyImageLater. Lives until the process ends.
+class FreeThread {
+public:
+	struct Item {
+		VmaAllocator  allocator  = nullptr;
+		VkBuffer      buffer     = VK_NULL_HANDLE;
+		VkImage       image      = VK_NULL_HANDLE;
+		VmaAllocation allocation = nullptr;
+	};
+
+	static FreeThread& Instance() {
+		static auto* instance = new FreeThread;
+		return *instance;
+	}
+	void Push(const Item& item) {
+		{
+			std::lock_guard lock(m_mutex);
+			m_items.push_back(item);
+		}
+		m_wake.notify_one();
+	}
+	// Returns whether there was something to wait for.
+	bool Drain() {
+		std::unique_lock lock(m_mutex);
+		const bool       waited = m_busy || !m_items.empty();
+		m_idle.wait(lock, [this] { return !m_busy && m_items.empty(); });
+		return waited;
+	}
+
+private:
+	FreeThread() {
+		std::thread([this] { Run(); }).detach();
+	}
+	void Run() {
+		using Clock = std::chrono::steady_clock;
+		std::vector<Item> items;
+		auto              report        = Clock::now() + std::chrono::seconds(10);
+		uint32_t          count         = 0;
+		uint32_t          longest_group = 0;
+		double            total_ms      = 0.0;
+		double            longest_ms    = 0.0;
+		while (true) {
+			{
+				std::unique_lock lock(m_mutex);
+				m_busy = false;
+				if (m_items.empty()) {
+					m_idle.notify_all();
+				}
+				m_wake.wait(lock, [this] { return !m_items.empty(); });
+				items.swap(m_items);
+				m_busy = true;
+			}
+			const auto begin = Clock::now();
+			for (const auto& item: items) {
+				if (item.buffer != VK_NULL_HANDLE) {
+					vmaDestroyBuffer(item.allocator, item.buffer, item.allocation);
+				} else {
+					vmaDestroyImage(item.allocator, item.image, item.allocation);
+				}
+			}
+			const auto end = Clock::now();
+			const auto ms  = std::chrono::duration<double, std::milli>(end - begin).count();
+			count += static_cast<uint32_t>(items.size());
+			total_ms += ms;
+			if (ms > longest_ms) {
+				longest_ms    = ms;
+				longest_group = static_cast<uint32_t>(items.size());
+			}
+			items.clear();
+			if (end >= report) {
+				std::printf("NHL27FREE: n=%u ms=%.1f longest=%.1f (%u blocks)\n", count, total_ms, longest_ms, longest_group);
+				std::fflush(stdout);
+				report        = end + std::chrono::seconds(10);
+				count         = 0;
+				longest_group = 0;
+				total_ms      = 0.0;
+				longest_ms    = 0.0;
+			}
+		}
+	}
+
+	std::mutex              m_mutex;
+	std::condition_variable m_wake;
+	std::condition_variable m_idle;
+	std::vector<Item>       m_items;
+	bool                    m_busy = false;
+};
+
+// Whether the helper thread frees the block. Not when video memory is over 85 % of its budget: there the next allocation
+// needs the memory at once, or it goes to system memory.
+bool FreeLater(VmaAllocator allocator) {
+	if (!FreeThreadOn()) {
+		return false;
+	}
+	const VkPhysicalDeviceMemoryProperties* properties = nullptr;
+	vmaGetMemoryProperties(allocator, &properties);
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	VkDeviceSize largest = 0;
+	VkDeviceSize usage   = 0;
+	VkDeviceSize budget  = 0;
+	for (uint32_t i = 0; i < properties->memoryHeapCount; i++) {
+		const auto& heap = properties->memoryHeaps[i];
+		if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 && heap.size > largest) {
+			largest = heap.size;
+			usage   = budgets[i].usage;
+			budget  = budgets[i].budget;
+		}
+	}
+	return usage < budget / 100 * 85;
+}
+
+bool DrainFreeThread() {
+	return FreeThreadOn() && FreeThread::Instance().Drain();
+}
+
 void DestroyRecycledImages(VmaAllocator allocator) {
+	(void)DrainFreeThread();
 	std::lock_guard lock(g_recycled_mutex);
 	for (const auto& entry: g_recycled) {
 		vmaDestroyImage(allocator, entry.image, entry.allocation);
@@ -69,6 +204,32 @@ void DestroyRecycledImages(VmaAllocator allocator) {
 }
 
 } // namespace
+
+[[gnu::noinline]] void DestroyBufferLater(VmaAllocator allocator, VkBuffer buffer, VmaAllocation allocation) {
+	if (!FreeLater(allocator)) {
+		vmaDestroyBuffer(allocator, buffer, allocation);
+		return;
+	}
+	FreeThread::Instance().Push({.allocator = allocator, .buffer = buffer, .allocation = allocation});
+}
+
+[[gnu::noinline]] void DestroyImageLater(VmaAllocator allocator, VkImage image, VmaAllocation allocation) {
+	if (!FreeLater(allocator)) {
+		vmaDestroyImage(allocator, image, allocation);
+		return;
+	}
+	FreeThread::Instance().Push({.allocator = allocator, .image = image, .allocation = allocation});
+}
+
+[[gnu::noinline]] VkResult CreateBufferOrDrain(VmaAllocator allocator, const VkBufferCreateInfo* buffer_info,
+                                               const VmaAllocationCreateInfo* allocation_info, VkBuffer* buffer,
+                                               VmaAllocation* allocation, VmaAllocationInfo* result) {
+	const auto created = vmaCreateBuffer(allocator, buffer_info, allocation_info, buffer, allocation, result);
+	if (created == VK_SUCCESS || !DrainFreeThread()) {
+		return created;
+	}
+	return vmaCreateBuffer(allocator, buffer_info, allocation_info, buffer, allocation, result);
+}
 
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
@@ -273,12 +434,12 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 		g_recycled_bytes += allocation_info.size;
 		while (g_recycled.size() > RecycledImagesMax || g_recycled_bytes > RecycledImageBytesMax) {
 			const auto& oldest = g_recycled.front();
-			vmaDestroyImage(allocator, oldest.image, oldest.allocation);
+			DestroyImageLater(allocator, oldest.image, oldest.allocation);
 			g_recycled_bytes -= oldest.size;
 			g_recycled.erase(g_recycled.begin());
 		}
 	} else {
-		vmaDestroyImage(allocator, image.image, image.allocation);
+		DestroyImageLater(allocator, image.image, image.allocation);
 	}
 	image.image      = nullptr;
 	image.allocation = nullptr;
