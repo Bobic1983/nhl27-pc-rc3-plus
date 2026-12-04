@@ -172,6 +172,14 @@ struct Api {
 	PFun_slPCLSetMarker*          pcl_set_marker       = nullptr;
 	PFun_slReflexSleep*           reflex_sleep         = nullptr;
 	PFun_slReflexSetOptions*      reflex_set_options   = nullptr;
+	PFun_slReflexGetState*        reflex_get_state     = nullptr; // optional: NHL27LAT log only
+};
+
+// NHL27LAT: time spent in slReflexSleep (flip-submit side) since the last latency line.
+struct SleepStats {
+	std::atomic<uint64_t> calls {0};
+	std::atomic<uint64_t> total_us {0};
+	std::atomic<uint64_t> longest_us {0};
 };
 
 struct CachedView {
@@ -191,6 +199,10 @@ struct State {
 	std::atomic<const char*> pending_fail {nullptr}; // a failure seen off the present thread
 	std::atomic<uint32_t>    api_errors {0};
 	std::atomic<uint64_t>    presenting {0}; // request id of the flip about to be presented
+	SleepStats               sleep;
+	uint64_t                 lat_calls      = 0; // present thread only
+	uint64_t                 lat_last_frame = 0; // present thread only: newest Reflex frame already counted
+	bool                     lat_no_report  = false;
 
 	// Ledger, frame tokens, gate, sequencer, matrices, views. Never held across a present or a sleep.
 	std::mutex      mutex;
@@ -408,6 +420,98 @@ sl::Resource MakeResource(const TagImage& image, VkDeviceMemory memory, VkImageV
 	return resource;
 }
 
+uint64_t NowUs() {
+	static const uint64_t frequency = [] {
+		LARGE_INTEGER f {};
+		QueryPerformanceFrequency(&f);
+		return static_cast<uint64_t>(f.QuadPart);
+	}();
+	LARGE_INTEGER counter {};
+	QueryPerformanceCounter(&counter);
+	return static_cast<uint64_t>(counter.QuadPart) / frequency * 1000000u +
+	       static_cast<uint64_t>(counter.QuadPart) % frequency * 1000000u / frequency;
+}
+
+struct Spread {
+	std::array<uint64_t, sl::kReflexFrameReportCount> v {};
+	size_t                                            n = 0;
+	void Add(uint64_t x) {
+		if (n < v.size()) {
+			v[n++] = x;
+		}
+	}
+	// Median and maximum in ms (Reflex times are microseconds).
+	void Get(double& median, double& maximum) {
+		median = maximum = 0.0;
+		if (n == 0) {
+			return;
+		}
+		std::sort(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n));
+		median  = static_cast<double>(v[n / 2]) / 1000.0;
+		maximum = static_cast<double>(v[n - 1]) / 1000.0;
+	}
+};
+
+// Present thread, about every 600 presents: one NHL27LAT line from the Reflex frame reports (only frames
+// not counted before). Read-only, changes nothing:
+//   total  = simulation start -> GPU done (the game frame's latency without input sampling and display)
+//   sim    = simulation start -> end (here: one guest flip to the next)
+//   render = render submit end -> GPU done (emulator GPU work and queues)
+//   queue  = render submit end -> GPU start
+//   sleep  = time in slReflexSleep since the last line
+void LogLatency() {
+	auto& g = G();
+	if (g.api.reflex_get_state == nullptr || ++g.lat_calls % 600 != 0) {
+		return;
+	}
+	static sl::ReflexState state; // ~16 KiB, present thread only
+	state = sl::ReflexState {};
+	const sl::Result result = g.api.reflex_get_state(state);
+	const uint64_t   calls  = g.sleep.calls.exchange(0, std::memory_order_relaxed);
+	const uint64_t   slept  = g.sleep.total_us.exchange(0, std::memory_order_relaxed);
+	const uint64_t   sleep_max = g.sleep.longest_us.exchange(0, std::memory_order_relaxed);
+	if (result != sl::Result::eOk || !state.latencyReportAvailable) {
+		if (!g.lat_no_report) {
+			g.lat_no_report = true;
+			std::printf("NHL27LAT: no report result=%s available=%d\n", ResultName(result),
+			            state.latencyReportAvailable ? 1 : 0);
+			std::fflush(stdout);
+		}
+		return;
+	}
+	Spread   total, sim, render, queue;
+	uint64_t newest = g.lat_last_frame;
+	for (const auto& r: state.frameReport) {
+		if (r.frameID == 0 || r.frameID <= g.lat_last_frame || r.simStartTime == 0 ||
+		    r.gpuRenderEndTime <= r.simStartTime) {
+			continue;
+		}
+		newest = std::max(newest, r.frameID);
+		total.Add(r.gpuRenderEndTime - r.simStartTime);
+		if (r.simEndTime >= r.simStartTime) {
+			sim.Add(r.simEndTime - r.simStartTime);
+		}
+		if (r.renderSubmitEndTime != 0 && r.gpuRenderEndTime >= r.renderSubmitEndTime) {
+			render.Add(r.gpuRenderEndTime - r.renderSubmitEndTime);
+		}
+		if (r.renderSubmitEndTime != 0 && r.gpuRenderStartTime >= r.renderSubmitEndTime) {
+			queue.Add(r.gpuRenderStartTime - r.renderSubmitEndTime);
+		}
+	}
+	g.lat_last_frame = newest;
+	double t_med = 0, t_max = 0, s_med = 0, s_max = 0, r_med = 0, r_max = 0, q_med = 0, q_max = 0;
+	total.Get(t_med, t_max);
+	sim.Get(s_med, s_max);
+	render.Get(r_med, r_max);
+	queue.Get(q_med, q_max);
+	std::printf("NHL27LAT: frames=%zu total=%.1f/%.1f sim=%.1f/%.1f render=%.1f/%.1f queue=%.1f/%.1f "
+	            "sleep=%llu/%.1f/%.1f (median/max ms; sleep calls/sum/max ms)\n",
+	            total.n, t_med, t_max, s_med, s_max, r_med, r_max, q_med, q_max,
+	            static_cast<unsigned long long>(calls), static_cast<double>(slept) / 1000.0,
+	            static_cast<double>(sleep_max) / 1000.0);
+	std::fflush(stdout);
+}
+
 } // namespace
 
 PFN_vkGetInstanceProcAddr LoaderBeforeInstance(PFN_vkGetInstanceProcAddr plain) {
@@ -585,6 +689,8 @@ void AfterDevice(GraphicContext& graphics) {
 		g.gate.Fail("feature-functions");
 		return;
 	}
+	// Optional, for the NHL27LAT log line only; missing = no latency line, nothing else changes.
+	ResolveFeature(sl::kFeatureReflex, "slReflexGetState", api.reflex_get_state);
 	// Reflex options must be set at least once, even off.
 	const sl::ReflexOptions reflex {};
 	const sl::Result        reflex_result = api.reflex_set_options(reflex);
@@ -672,6 +778,7 @@ PresentStep BeforePresent(uint32_t width, uint32_t height) {
 		return {};
 	}
 	const uint64_t  request = g.presenting.exchange(0, std::memory_order_relaxed);
+	LogLatency();
 	std::lock_guard lock(g.mutex);
 	const auto      take = g.ledger.TakeForPresent(request);
 	g.presents++;
@@ -796,7 +903,15 @@ void FlipSubmitted(bool guest_thread) {
 	Marker(sl::PCLMarker::eRenderSubmitEnd, ending);
 	const bool may_sleep = g.cfg.reflex_sleep == 2 || (g.cfg.reflex_sleep == 1 && guest_thread);
 	if (next != nullptr && may_sleep && g.reflex_on.load(std::memory_order_relaxed)) {
+		const uint64_t begin = NowUs();
 		g.api.reflex_sleep(*next);
+		const uint64_t spent = NowUs() - begin;
+		g.sleep.calls.fetch_add(1, std::memory_order_relaxed);
+		g.sleep.total_us.fetch_add(spent, std::memory_order_relaxed);
+		uint64_t longest = g.sleep.longest_us.load(std::memory_order_relaxed);
+		while (spent > longest &&
+		       !g.sleep.longest_us.compare_exchange_weak(longest, spent, std::memory_order_relaxed)) {
+		}
 	}
 	Marker(sl::PCLMarker::eSimulationStart, next);
 }
