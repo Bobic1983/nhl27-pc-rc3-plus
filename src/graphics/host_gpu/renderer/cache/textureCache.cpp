@@ -2798,7 +2798,22 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	return image.FindView(desc.view_info);
 }
 
-vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, ImageId* stencil) {
+// GR5 (port of Faceoff v0.50 ff51e03d, KYTY_SKIP_CLEARED_DEPTH_UPLOAD=0 = off): the whole depth plane is cleared
+// when the pass starts, so the guest bytes are never seen. NHL 27 reuses the memory of its 3840x2160 depth target in
+// each frame (a buffer write marks it), and one upload is 33 MB. Stencil is a separate associated image here and is
+// refreshed as before.
+static bool SkipClearedDepthUpload() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SKIP_CLEARED_DEPTH_UPLOAD");
+		const bool  on    = value == nullptr || value[0] != '0';
+		std::printf("NHL27GR5: on=%d\n", on ? 1 : 0);
+		std::fflush(stdout);
+		return on;
+	}();
+	return enabled;
+}
+
+vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, ImageId* stencil, bool depth_clear) {
 	if (desc.type != BindingType::DepthTarget) {
 		EXIT("TextureCache: invalid depth-target binding\n");
 	}
@@ -2830,6 +2845,18 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		}
 		K4::Bound(image, inserted);
 		metadata->second.owner = id; // M1 (Faceoff v0.40 4fa0efd7): owner for GetMetaInfo/MetaCovered
+	}
+	if (depth_clear && image.IsBufferModified() && !image.IsCpuDirty() && image.info.samples == 1 &&
+	    image.info.resources.levels == 1 && image.info.resources.layers == 1 && SkipClearedDepthUpload()) {
+		image.ClearBufferModified();
+		static std::atomic<uint64_t> skipped {0};
+		const auto count = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+		if (count == 1 || count == 1000 || count % 10000 == 0) {
+			std::printf("NHL27DEPTHSKIP: %" PRIu64 " uploads left out before a depth clear (last %ux%u at 0x%" PRIx64
+			            ")\n",
+			            count, image.info.extent.width, image.info.extent.height, image.info.data.address);
+			std::fflush(stdout);
+		}
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
