@@ -19,6 +19,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cctype>
+#include <fstream>
+#include <iterator>
+#include <memory>
+#include <sstream>
+#include <unordered_set>
+#include <vector>
 #include <cinttypes>
 #include <climits>
 #include <cstdio>
@@ -359,6 +367,66 @@ static std::unordered_map<std::string, Entry> g_entries; // key: host path of th
 static std::atomic<uint32_t>                  g_read_lines {0};
 static constexpr uint32_t                     MAX_READ_LINES = 2000;
 
+// chunk-ersatz.txt in the mod folder: lines "<path below /app0> <offset hex> <size> <replacement file>".
+// Reads of that byte range of the game file get the replacement bytes (same size; the game file is untouched).
+struct ChunkPatch {
+	std::string          suffix; // "/" + lowercase relative path with '/'
+	uint64_t             offset = 0;
+	std::vector<uint8_t> data;
+	std::string          label;
+	std::atomic_bool     logged {false};
+};
+
+static std::vector<std::unique_ptr<ChunkPatch>> g_patches;
+static std::unordered_set<std::string>          g_patch_files; // lowercase file names, quick filter
+
+static std::string LowerSlash(std::string s) {
+	for (auto& c: s) {
+		c = (c == '\\') ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	}
+	return s;
+}
+
+static void LoadChunkPatches() {
+	std::ifstream in(g_dir / "chunk-ersatz.txt");
+	if (!in) {
+		return;
+	}
+	std::string line;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') {
+			line.pop_back();
+		}
+		if (line.empty() || line[0] == '#') {
+			continue;
+		}
+		std::istringstream ls(line);
+		std::string        rel;
+		std::string        off_text;
+		std::string        file;
+		uint64_t           size = 0;
+		if (!(ls >> rel >> off_text >> size >> file)) {
+			std::printf("NHL27MOD: chunk-ersatz.txt: bad line skipped: %s\n", line.c_str());
+			continue;
+		}
+		auto patch    = std::make_unique<ChunkPatch>();
+		patch->suffix = "/" + LowerSlash(rel);
+		patch->offset = std::strtoull(off_text.c_str(), nullptr, 16);
+		patch->label  = file;
+		std::ifstream data(g_dir / Common::PathFromUtf8(file), std::ios::binary);
+		patch->data.assign(std::istreambuf_iterator<char>(data), std::istreambuf_iterator<char>());
+		if (patch->data.size() != size) {
+			std::printf("NHL27MOD: chunk-ersatz %s has %zu bytes, expected %" PRIu64 " -> skipped\n", file.c_str(),
+			            patch->data.size(), size);
+			continue;
+		}
+		g_patch_files.insert(patch->suffix.substr(patch->suffix.rfind('/') + 1));
+		std::printf("NHL27MOD: chunk-ersatz %s -> %s offset=0x%" PRIx64 " size=%" PRIu64 "\n", file.c_str(),
+		            rel.c_str(), patch->offset, size);
+		g_patches.push_back(std::move(patch));
+	}
+}
+
 static void Init() {
 	std::call_once(g_init_once, [] {
 		const char* setting = std::getenv("KYTY_MOD_DIR");
@@ -373,6 +441,7 @@ static void Init() {
 		}
 		g_active = true;
 		std::printf("NHL27MOD: mod layer on, folder %s\n", setting);
+		LoadChunkPatches();
 	});
 }
 
@@ -405,6 +474,22 @@ static std::filesystem::path Redirect(const std::string& rel_path, const std::fi
 } // namespace Mod
 
 void NoteModRead(const std::filesystem::path& host_path, uint64_t offset, uint64_t size) {
+	// KYTY_MOD_TRACE_CAS=1: every read of a .cas file with offset (to map loads to bundles via the TOC).
+	static const bool trace_cas = [] {
+		const char* v = std::getenv("KYTY_MOD_TRACE_CAS");
+		return v != nullptr && v[0] == '1';
+	}();
+	if (trace_cas && size != 0 && host_path.extension() == ".cas") {
+		static std::atomic<uint32_t> s_lines {0};
+		if (s_lines.fetch_add(1, std::memory_order_relaxed) < 200000) {
+			const auto parent = host_path.parent_path();
+			std::printf("NHL27CAS: t=%.3f %s/%s/%s offset=0x%" PRIx64 " size=0x%" PRIx64 "\n",
+			            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+			            Common::PathToString(parent.parent_path().parent_path().parent_path().filename()).c_str(),
+			            Common::PathToString(parent.filename()).c_str(),
+			            Common::PathToString(host_path.filename()).c_str(), offset, size);
+		}
+	}
 	if (!Mod::g_active.load(std::memory_order_relaxed) || size == 0) {
 		return;
 	}
@@ -425,6 +510,34 @@ void NoteModRead(const std::filesystem::path& host_path, uint64_t offset, uint64
 	}
 	std::printf("NHL27MOD: read %s offset=0x%" PRIx64 " size=0x%" PRIx64 " (mod data from 0x%" PRIx64 ")\n",
 	            Common::PathToString(host_path.filename()).c_str(), offset, size, original_size);
+}
+
+void PatchModRead(const std::filesystem::path& host_path, uint64_t offset, void* buf, uint64_t size) {
+	if (size == 0 || buf == nullptr) {
+		return;
+	}
+	Mod::Init();
+	if (Mod::g_patches.empty()) {
+		return;
+	}
+	const auto name = Mod::LowerSlash(Common::PathToString(host_path.filename()));
+	if (Mod::g_patch_files.find(name) == Mod::g_patch_files.end()) {
+		return;
+	}
+	const auto full = Mod::LowerSlash(Common::PathToString(host_path));
+	for (const auto& p: Mod::g_patches) {
+		const uint64_t p_end = p->offset + p->data.size();
+		if (p->offset >= offset + size || p_end <= offset || !full.ends_with(p->suffix)) {
+			continue;
+		}
+		const uint64_t from = std::max(offset, p->offset);
+		const uint64_t to   = std::min(offset + size, p_end);
+		std::memcpy(static_cast<uint8_t*>(buf) + (from - offset), p->data.data() + (from - p->offset), to - from);
+		if (!p->logged.exchange(true)) {
+			std::printf("NHL27MOD: chunk-ersatz used: %s (read offset=0x%" PRIx64 " size=0x%" PRIx64 ")\n",
+			            p->label.c_str(), offset, size);
+		}
+	}
 }
 
 std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) {
@@ -789,6 +902,7 @@ static int64_t KernelReadImpl(int d, void* buf, size_t nbytes) {
 		return KERNEL_ERROR_EIO;
 	}
 
+	PatchModRead(file->real_name, pos, buf, bytes_read);
 	NoteModRead(file->real_name, pos, bytes_read);
 	LOGF("\tRead %u bytes from: %s\n", bytes_read, Common::PathToString(file->real_name).c_str());
 
@@ -920,6 +1034,7 @@ static int64_t KernelPreadImpl(int d, void* buf, size_t nbytes, int64_t offset) 
 		return KERNEL_ERROR_EIO;
 	}
 
+	PatchModRead(file->real_name, static_cast<uint64_t>(offset), buf, bytes_read);
 	NoteModRead(file->real_name, static_cast<uint64_t>(offset), bytes_read);
 	LOGF("\tRead %u bytes (pos = %" PRId64 ") from: %s\n", bytes_read, offset,
 	     Common::PathToString(file->real_name).c_str());
@@ -1015,6 +1130,8 @@ static int64_t KernelPreadvImpl(int d, const KernelIovec* iov, int iovcnt, int64
 		const Common::HitchWhy::Span hitch_span(Common::HitchWhy::Cause::Io); // D2d
 		file->f.Read(buffer.iov_base, count, &bytes);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes);
+		PatchModRead(file->real_name, static_cast<uint64_t>(offset) + static_cast<uint64_t>(bytes_read),
+		             buffer.iov_base, bytes);
 		bytes_read += bytes;
 		remaining -= bytes;
 		if (bytes < count) {

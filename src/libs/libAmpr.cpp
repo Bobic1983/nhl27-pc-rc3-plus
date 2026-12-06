@@ -1490,6 +1490,7 @@ static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t 
 	}
 
 	file.Close();
+	LibKernel::FileSystem::PatchModRead(host_path, file_offset, reinterpret_cast<void*>(destination), *bytes_read);
 	return OK;
 }
 
