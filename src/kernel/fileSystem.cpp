@@ -19,13 +19,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cinttypes>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <string>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::LibKernel::FileSystem {
@@ -337,6 +342,91 @@ static bool HasWindowsForbiddenFilenameCharacter(const std::string& relative_pat
 }
 #endif
 
+// NHL27MOD: optional mod layer for /app0 (KYTY_MOD_DIR = folder that mirrors /app0). A file that exists there
+// replaces the game file of the same relative path; everything else (and every directory) resolves unchanged.
+// The game dump itself is never written. Unset or empty KYTY_MOD_DIR = no change at all.
+namespace Mod {
+
+struct Entry {
+	uint64_t original_size = 0; // reads at or beyond this offset touch data the mod added
+};
+
+static std::once_flag                         g_init_once;
+static std::filesystem::path                  g_dir;
+static std::atomic_bool                       g_active {false};
+static Common::Mutex                          g_mutex;
+static std::unordered_map<std::string, Entry> g_entries; // key: host path of the mod file
+static std::atomic<uint32_t>                  g_read_lines {0};
+static constexpr uint32_t                     MAX_READ_LINES = 2000;
+
+static void Init() {
+	std::call_once(g_init_once, [] {
+		const char* setting = std::getenv("KYTY_MOD_DIR");
+		if (setting == nullptr || setting[0] == '\0') {
+			return;
+		}
+		g_dir = Common::PathFromUtf8(setting);
+		std::error_code ec;
+		if (!std::filesystem::is_directory(g_dir, ec)) {
+			std::printf("NHL27MOD: KYTY_MOD_DIR is not a folder, mod layer off: %s\n", setting);
+			return;
+		}
+		g_active = true;
+		std::printf("NHL27MOD: mod layer on, folder %s\n", setting);
+	});
+}
+
+// Returns the mod file for a path below /app0, or an empty path.
+static std::filesystem::path Redirect(const std::string& rel_path, const std::filesystem::path& original) {
+	Init();
+	if (!g_active || rel_path.empty()) {
+		return {};
+	}
+	const auto      candidate = g_dir / Common::PathFromUtf8(rel_path);
+	std::error_code ec;
+	if (!std::filesystem::is_regular_file(candidate, ec)) {
+		return {};
+	}
+	const auto        key = Common::PathToString(candidate);
+	Common::LockGuard lock(g_mutex);
+	if (g_entries.find(key) == g_entries.end()) {
+		Entry entry;
+		entry.original_size = std::filesystem::is_regular_file(original, ec)
+		                          ? static_cast<uint64_t>(std::filesystem::file_size(original, ec))
+		                          : 0;
+		g_entries.emplace(key, entry);
+		std::printf("NHL27MOD: /app0/%s -> mod file (original %" PRIu64 " bytes, mod %" PRIu64 " bytes)\n",
+		            rel_path.c_str(), entry.original_size,
+		            static_cast<uint64_t>(std::filesystem::file_size(candidate, ec)));
+	}
+	return candidate;
+}
+
+} // namespace Mod
+
+void NoteModRead(const std::filesystem::path& host_path, uint64_t offset, uint64_t size) {
+	if (!Mod::g_active.load(std::memory_order_relaxed) || size == 0) {
+		return;
+	}
+	uint64_t original_size = 0;
+	{
+		Common::LockGuard lock(Mod::g_mutex);
+		const auto        it = Mod::g_entries.find(Common::PathToString(host_path));
+		if (it == Mod::g_entries.end()) {
+			return;
+		}
+		original_size = it->second.original_size;
+	}
+	if (offset + size <= original_size) {
+		return; // only original bytes of the copied file
+	}
+	if (Mod::g_read_lines.fetch_add(1, std::memory_order_relaxed) >= Mod::MAX_READ_LINES) {
+		return;
+	}
+	std::printf("NHL27MOD: read %s offset=0x%" PRIx64 " size=0x%" PRIx64 " (mod data from 0x%" PRIx64 ")\n",
+	            Common::PathToString(host_path.filename()).c_str(), offset, size, original_size);
+}
+
 std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) {
 	Common::LockGuard lock(m_mutex);
 
@@ -366,6 +456,11 @@ std::filesystem::path MountPoints::ResolvePath(const std::string& mounted_name) 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (HasWindowsForbiddenFilenameCharacter(rel_path)) {
 			::printf("FileSystem: Windows-incompatible guest filename: %s\n", mounted_name.c_str());
+		}
+		if (p.point == "/app0/") {
+			if (auto mod_path = Mod::Redirect(rel_path, p.dir / native_rel_path); !mod_path.empty()) {
+				return mod_path;
+			}
 		}
 		return p.dir / native_rel_path;
 #else
@@ -694,6 +789,7 @@ static int64_t KernelReadImpl(int d, void* buf, size_t nbytes) {
 		return KERNEL_ERROR_EIO;
 	}
 
+	NoteModRead(file->real_name, pos, bytes_read);
 	LOGF("\tRead %u bytes from: %s\n", bytes_read, Common::PathToString(file->real_name).c_str());
 
 	return bytes_read;
@@ -824,6 +920,7 @@ static int64_t KernelPreadImpl(int d, void* buf, size_t nbytes, int64_t offset) 
 		return KERNEL_ERROR_EIO;
 	}
 
+	NoteModRead(file->real_name, static_cast<uint64_t>(offset), bytes_read);
 	LOGF("\tRead %u bytes (pos = %" PRId64 ") from: %s\n", bytes_read, offset,
 	     Common::PathToString(file->real_name).c_str());
 
@@ -927,6 +1024,7 @@ static int64_t KernelPreadvImpl(int d, const KernelIovec* iov, int iovcnt, int64
 	if (!file->f.Seek(position)) {
 		return KERNEL_ERROR_EIO;
 	}
+	NoteModRead(file->real_name, static_cast<uint64_t>(offset), static_cast<uint64_t>(bytes_read));
 	LOGF("\tReadv %" PRId64 " bytes (pos = %" PRId64 ", iovcnt = %d) from: %s\n", bytes_read,
 	     offset, iovcnt, Common::PathToString(file->real_name).c_str());
 	return bytes_read;

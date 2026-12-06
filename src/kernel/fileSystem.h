@@ -56,6 +56,8 @@ void                  Mount(const std::filesystem::path& folder, const std::stri
 void                  Umount(const std::string& folder_or_point);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
+// NHL27MOD (KYTY_MOD_DIR): logs a read that reaches data a mod file adds beyond the original file size.
+void NoteModRead(const std::filesystem::path& host_path, uint64_t offset, uint64_t size);
 // Returns whether d is an open file, directory or device descriptor.
 bool                  IsOpenDescriptor(int d);
 
