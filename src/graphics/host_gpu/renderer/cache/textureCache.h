@@ -112,9 +112,8 @@ public:
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
 	// stencil (optional) receives the stencil association the target refreshed, if any.
-	// depth_clear (GR5): the pass clears the depth plane, so a pending upload of the guest bytes can be left out.
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc,
-	                                            ImageId* stencil = nullptr, bool depth_clear = false);
+	                                            ImageId* stencil = nullptr);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
 		TouchImage(image);

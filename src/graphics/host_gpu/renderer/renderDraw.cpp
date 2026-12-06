@@ -1114,17 +1114,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			EXIT("depth target changed after render-state discovery\n");
 		}
 		// A reused acquisition had no depth clear and no HTile clear to consume.
-		// GR5: a depth clear or a pending HTile clear of this slice overwrites the whole plane.
-		const auto depth_cleared = [&] {
-			const auto& metadata = depth.desc.info.metadata;
-			return depth.depth_clear_enable ||
-			       (metadata.kind == ImageMetadataKind::Htile &&
-			        cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer));
-		};
 		const auto image_view =
-		    memo != nullptr
-		        ? memo->depth_view
-		        : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id, depth_cleared());
+		    memo != nullptr ? memo->depth_view
+		                    : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id);
 		depth_view = image_view;
 		if (memo == nullptr) {
 			const auto& metadata = depth.desc.info.metadata;
