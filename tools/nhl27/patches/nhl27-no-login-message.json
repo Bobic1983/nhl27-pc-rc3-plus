@@ -1,0 +1,21 @@
+{
+  "name": "NHL 27 without the sign-in message",
+  "id": "PPSA34063",
+  "version": "01.003.001",
+  "process": "eboot.bin",
+  "credits": ["Bobic1983 / Claude (static analysis, 2026-11-21)"],
+  "mods": [
+    {
+      "name": "Failed login without the 'sign-in required' message box",
+      "enabled": true,
+      "comment": "Tested on PC 2026-11-21. Login reply on failure (function 0x36CE2E0): without server messages the game adds a GenericMessage (text from the login code, e.g. TXT_UNABLE_TO_LOGIN). The existing branch 'cmp [rbx+0x18],0 / je' skips that; here it is made unconditional (je -> jmp). LoginFlow:CheckLoginMessages then reports 'no messages to show' and ends without a message box.",
+      "memory": [
+        {
+          "offset": "036CE43E",
+          "off": "48837b18000f84f3000000",
+          "on": "48837b1800e9f400000090"
+        }
+      ]
+    }
+  ]
+}
