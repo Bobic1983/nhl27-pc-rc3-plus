@@ -117,8 +117,9 @@ Full instructions: [docs/BUILDING.md](docs/BUILDING.md). Test procedure: [docs/T
 
 ## Bug reports and support
 
-This is a personal project with no support promise. GitHub issues are not enabled on this repository at the
-moment. Problems that also happen with Faceoff belong to [Matus' project](https://github.com/MatusRiedl/nhl27-pc-faceoff);
+This is a personal project with no support promise. Report problems of this fork in the
+[issues](https://github.com/Bobic1983/nhl27-pc-rc3-plus/issues) with your hardware, driver, `cfgGlobal.json` changes
+and the `play_log.txt` of the session. Problems that also happen with Faceoff belong to [Matus' project](https://github.com/MatusRiedl/nhl27-pc-faceoff);
 please do not report problems of this fork there.
 
 ## Credits

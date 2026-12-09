@@ -205,4 +205,4 @@ Test conditions for every statement: Ryzen 7 9800X3D, RTX 5080, 64 GB, Windows 1
 1. Port the Faceoff v0.55 ideas on thread priority and draw-thread work as separate, switchable changes and test
    them one at a time.
 2. Continue the bad-match investigation (memory page sharing).
-3. Decide whether to enable GitHub issues for bug reports.
+3. Bug reports: GitHub issues are enabled since 2026-12-09.
