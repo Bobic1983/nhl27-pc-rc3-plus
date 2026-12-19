@@ -11,6 +11,11 @@ See also: [README.md](README.md), [PROJECT_STATUS.md](PROJECT_STATUS.md), [UPSTR
 ## [Unreleased]
 
 ### Added
+- **Game patch ED1:** in-game player and team editor unlocked in Franchise mode (developer switches
+  `gFEGameModesCreationZone_ForceEnable`/`ForceUnlock` default on). Tested on PC 2026-12-17.
+- **Game patch ED7c:** ratings changed in the in-game editor no longer fall back at the end of the season, skaters
+  and goalies. The editor commit also shifts both hidden development bounds the season end clamps to. Tested on PC
+  2026-12-19; several seasons not tested yet. Both in `tools/nhl27/patches/nhl27-no-login-message.json`.
 - Repository documentation: `PROJECT_STATUS.md`, `CHANGELOG.md`, `UPSTREAM.md`, `AGENTS.md`,
   `docs/BUILDING.md`, `docs/TESTING.md`. No code changes.
 

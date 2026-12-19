@@ -66,7 +66,7 @@ to Vulkan, and a presentation layer with the game's FSR 3 path. This fork adds:
 | `src/` | emulator source (upstream layout) |
 | `tests/` | unit tests (upstream, plus `FrameGenTests.cpp`) |
 | `tools/nhl27/cfgGlobal.json` | tested configuration of this fork |
-| `tools/nhl27/patches/` | game patch removing the sign-in message box |
+| `tools/nhl27/patches/` | game patch: no sign-in message box, Franchise in-game editor unlocked (ED1), edited ratings kept at the season end (ED7c) |
 | `tools/pgo/` | PGO profiles and recipe (upstream) |
 | `docs/` | upstream documentation, the previous README, `BUILDING.md`, `TESTING.md` |
 | `.github/workflows/build.yml` | upstream workflow; does not run for this fork (see Build & Test Status) |

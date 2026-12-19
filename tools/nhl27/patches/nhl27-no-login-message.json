@@ -3,7 +3,9 @@
   "id": "PPSA34063",
   "version": "01.003.001",
   "process": "eboot.bin",
-  "credits": ["Bobic1983 / Claude (static analysis, 2026-11-21)"],
+  "credits": [
+    "Bobic1983 / Claude (static analysis 2026-11-21, in-game editor 2026-12-17/19)"
+  ],
   "mods": [
     {
       "name": "Failed login without the 'sign-in required' message box",
@@ -14,6 +16,50 @@
           "offset": "036CE43E",
           "off": "48837b18000f84f3000000",
           "on": "48837b1800e9f400000090"
+        }
+      ]
+    },
+    {
+      "name": "ED1: In-game player and team editor unlocked in Franchise mode",
+      "enabled": true,
+      "comment": "Tested on PC 2026-12-17. The Creation Zone has developer switches 'Force all objects to be enabled' and 'Force all objects to be unlocked' (gFEGameModesCreationZone_ForceEnable/ForceUnlock). They are registered around 0x3736037/0x373606B with a default value taken from r8; here the default becomes 1 instead of 0 (xor r8d,r8d -> mov r8b,1, same length). The editor then no longer sets its lock/disable bits, so all fields can be edited in Franchise mode. Side effect: the team editor is unlocked too. Use together with ED7c, otherwise edited ratings fall back at the end of the season.",
+      "memory": [
+        {
+          "offset": "03736037",
+          "off": "4c89e64531c04531c9",
+          "on": "4c89e641b0014531c9"
+        },
+        {
+          "offset": "0373606B",
+          "off": "4c89e64531c04531c9",
+          "on": "4c89e641b0014531c9"
+        }
+      ]
+    },
+    {
+      "name": "ED7c: Ratings changed in the in-game editor survive the end of the season (skaters and goalies)",
+      "enabled": true,
+      "comment": "Tested on PC 2026-12-19 (skater and goalie, all ratings lowered, kept after the season end; also without ED4). Cause: at the season end the game clamps every rating (minus bonus) between two hidden bounds stored in the player record and grows it from there (0x3a1b4e0). The in-game editor only writes the visible rating, so it snapped back. Patch: the editor commit call at 0x4228EAA sets a flag (code cave at module offset 0x40000000); both byte setters used by the commit (0x4342F65, 0x43367EA) jump to a cave that, while the flag is set, shifts both bounds by the same difference (0..99, only if the old rating is within 15 of the first bound). Skaters: group 1 bounds +0x2B/+0x2A and -0x21, group 2 +0x4F and +0x12 (relative to the rating block). Goalies (recognised by 0xFFFF at block +0xAD): group 1 like skaters, group 2 +0x36/+0x35 and -0x27. The shown overall (field 0x56) also moves overall and its bound. Not yet tested: long franchises over several seasons.",
+      "memory": [
+        {
+          "offset": "40000000",
+          "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+          "on": "00000000000000000000000000000000c605e9ffffff01488b074883ec08ff50084883c408c605d4ffffff00c30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000803d79ffffff000f8486010000514150415189f06683bfad000000ff74580fb64ff083f9030f876301000083f8560f84180100008d48fe83f9030f869100000083f8070f824501000083f8090f868d00000083f80b0f84840000008d48a283f9117605e92601000041b84f00000041bb3d000000eb7583f8560f84cd0000008d48fe83f903764a83f8070f82fe00000083f80b764a83f85e0f82f000000083f862762083f8630f84e200000083f86b0f87d900000041b83500000041bb27000000eb2841b83600000041bb27000000eb1a41b82b00000041bb21000000eb0c41b82a00000041bb21000000440fb61407440fb6ca4529d10f84910000004901c0420fb60c074489d029c883f80f7f7f83f8f17c7a4401c985c9790231c983f9637e05b96300000042880c074d29d8420fb60c074401c985c9790231c983f9637e05b96300000042880c07eb42440fb65756440fb6ca4529d174340fb64f074401c985c9790231c983f9637e05b963000000884f070fb64f314401c985c9790231c983f9637e05b963000000884f31415941585989f0881407c3"
+        },
+        {
+          "offset": "04228EAA",
+          "off": "488b07ff5008",
+          "on": "e86171dd3b90"
+        },
+        {
+          "offset": "04342F65",
+          "off": "89f0881407c3",
+          "on": "e916d1cb3b90"
+        },
+        {
+          "offset": "043367EA",
+          "off": "89f0881407c3",
+          "on": "e99198cc3b90"
         }
       ]
     }
