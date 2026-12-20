@@ -4,7 +4,7 @@
   "version": "01.003.001",
   "process": "eboot.bin",
   "credits": [
-    "Bobic1983 / Claude (static analysis 2026-11-21, in-game editor 2026-12-17/19)"
+    "Bobic1983 / Claude (static analysis 2026-11-21, year-end fix 2026-12-16, in-game editor 2026-12-17/19)"
   ],
   "mods": [
     {
@@ -16,6 +16,18 @@
           "offset": "036CE43E",
           "off": "48837b18000f84f3000000",
           "on": "48837b1800e9f400000090"
+        }
+      ]
+    },
+    {
+      "name": "CAP1: No crash at the Franchise year end when a junior player record is missing (GetJuniorPlayersInRegion)",
+      "enabled": true,
+      "comment": "Tested on PC 2026-12-16 (season ran past the year end into September 2027, league alive). Crash at 0x3c35bb3 with a higher salary cap: CoachAttributeLevel::ProcessYearEnd calls Staffing::LeagueLogic::GetJuniorPlayersInRegion (0x3c35af0), and map[id] (0x3c35c50) returns NULL for one player of the growth list. New: test rdi,rdi / je to the next entry; only for that player the three setters (fields 0x15/0x19/0x16) are skipped. Room from push imm8 / pop rsi instead of mov esi,imm32, same length, add r13,0x18 stays at 0x3c35be1.",
+      "memory": [
+        {
+          "offset": "03C35BA2",
+          "off": "488b384989c7418b5508be1500000031c9488b07ff5018498b3f418b550cbe1900000031c9488b07ff5018498b3f418b5510be1600000031c9488b07ff5018",
+          "on": "488b384885ff74374989c7418b55086a155e31c9488b07ff5018498b3f418b550c6a195e31c9488b07ff5018498b3f418b55106a165e31c9488b07ff501890"
         }
       ]
     },

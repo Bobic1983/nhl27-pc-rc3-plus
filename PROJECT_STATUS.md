@@ -24,11 +24,15 @@ one change per test match, and changes that make matches worse are reverted (see
 
 ## Current Version
 
-- Release **v0.1.0**, tag `v0.1.0` on commit `a846b8c1`, published 2026-12-08.
-- Asset `nhl27-pc-rc3-plus-v0.1.0.zip`, 11,793,597 bytes, SHA-256
-  `d5444f1842a0d3ca7646a91e295340a30629f99e459a9a6ac9a5a2d89460e373` (download re-checked 2026-12-09, locally checked).
+- Release **v0.1.1**, tag `v0.1.1`, published 2026-12-20: same `kyty_emulator.exe` as v0.1.0, new game patches
+  (CAP1, ED1, ED7c) and documentation.
+- Asset `nhl27-pc-rc3-plus-v0.1.1.zip`, 11,788,686 bytes, SHA-256
+  `ce354dc0bbf6188c6766ca904c4f28fee65a7780532ac6e55518ee818e788691` (locally checked). It differs from the v0.1.0 zip only in
+  `patches/nhl27-no-login-message.json` and `README.md`.
 - `kyty_emulator.exe` in the zip: SHA-256 starts with `7cdd54948933`; this exact file was play-tested on 2026-12-08.
-- Since v0.1.0: documentation only (see CHANGELOG, Unreleased).
+  The patches were play-tested on the maintainer's own build with the same patch engine (CAP1 2026-12-16, ED1 2026-12-17,
+  ED7c 2026-12-19).
+- Previous: v0.1.0 (2026-12-08, commit `a846b8c1`, zip SHA-256 `d5444f1842a0d3ca7646a91e295340a30629f99e459a9a6ac9a5a2d89460e373`).
 
 ## Upstream Repository
 
@@ -66,7 +70,7 @@ to Vulkan, and a presentation layer with the game's FSR 3 path. This fork adds:
 | `src/` | emulator source (upstream layout) |
 | `tests/` | unit tests (upstream, plus `FrameGenTests.cpp`) |
 | `tools/nhl27/cfgGlobal.json` | tested configuration of this fork |
-| `tools/nhl27/patches/` | game patch: no sign-in message box, Franchise in-game editor unlocked (ED1), edited ratings kept at the season end (ED7c) |
+| `tools/nhl27/patches/` | game patch: no sign-in message box, no crash at the Franchise year end (CAP1), Franchise in-game editor unlocked (ED1), edited ratings kept at the season end (ED7c) |
 | `tools/pgo/` | PGO profiles and recipe (upstream) |
 | `docs/` | upstream documentation, the previous README, `BUILDING.md`, `TESTING.md` |
 | `.github/workflows/build.yml` | upstream workflow; does not run for this fork (see Build & Test Status) |
@@ -137,6 +141,7 @@ Test conditions for every statement: Ryzen 7 9800X3D, RTX 5080, 64 GB, Windows 1
 
 ## Recent Changes
 
+- 2026-12-20: release v0.1.1 (same exe as v0.1.0): game patches CAP1, ED1, ED7c.
 - 2026-12-09: repository documentation (this file, CHANGELOG, UPSTREAM, AGENTS, BUILDING, TESTING).
 - 2026-12-08: release v0.1.0; release build without local paths in the binary; README for the public fork.
 - 2026-12-06/07: mod layer MOD1 and MOD3.

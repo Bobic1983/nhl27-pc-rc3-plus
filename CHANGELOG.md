@@ -10,12 +10,20 @@ See also: [README.md](README.md), [PROJECT_STATUS.md](PROJECT_STATUS.md), [UPSTR
 
 ## [Unreleased]
 
+## [0.1.1] – 2026-12-20
+
+Same `kyty_emulator.exe` as v0.1.0 (no code changes); new game patches and documentation. The zip differs from
+v0.1.0 only in `patches/nhl27-no-login-message.json` and `README.md`.
+
 ### Added
+- **Game patch CAP1:** no crash at the Franchise year end when the game finds no record for a junior player
+  (`GetJuniorPlayersInRegion`, seen with a higher salary cap). Only that player's three updates are skipped. Tested on
+  PC 2026-12-16 (season past the year end, league alive).
 - **Game patch ED1:** in-game player and team editor unlocked in Franchise mode (developer switches
   `gFEGameModesCreationZone_ForceEnable`/`ForceUnlock` default on). Tested on PC 2026-12-17.
 - **Game patch ED7c:** ratings changed in the in-game editor no longer fall back at the end of the season, skaters
   and goalies. The editor commit also shifts both hidden development bounds the season end clamps to. Tested on PC
-  2026-12-19; several seasons not tested yet. Both in `tools/nhl27/patches/nhl27-no-login-message.json`.
+  2026-12-19; several seasons not tested yet. CAP1, ED1 and ED7c are in `tools/nhl27/patches/nhl27-no-login-message.json`.
 - Repository documentation: `PROJECT_STATUS.md`, `CHANGELOG.md`, `UPSTREAM.md`, `AGENTS.md`,
   `docs/BUILDING.md`, `docs/TESTING.md`. No code changes.
 

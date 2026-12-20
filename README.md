@@ -1,6 +1,6 @@
 # nhl27-pc-rc3-plus
 
-**Status: published, experimental, in development.** Latest release: [v0.1.0](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.0) (8 December 2026).
+**Status: published, experimental, in development.** Latest release: [v0.1.1](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.1) (20 December 2026).
 See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the detailed state and [CHANGELOG.md](CHANGELOG.md) for the history.
 
 A personal fork of **Matus Riedl's NHL 27 Enhanced** build of the KytyPS5 emulator, based on his release
@@ -63,7 +63,8 @@ Tried and reverted (still in the history): `GR3` late flip, `GR4` free thread, `
 A game patch file `tools/nhl27/patches/nhl27-no-login-message.json` removes the "sign-in required" message box
 that appears because the emulator has no PSN connection. Online play does not work and is not a goal.
 The same file also unlocks the in-game player and team editor in Franchise mode (ED1) and keeps ratings changed there
-from falling back at the end of the season, for skaters and goalies (ED7c). Both were tested on PC; long franchises
+from falling back at the end of the season, for skaters and goalies (ED7c), and it prevents a crash at the Franchise
+year end when the game misses a junior player record (CAP1). All three were tested on PC; long franchises
 over several seasons are not tested yet. Switch a patch off with `"enabled": false`.
 
 ## Supported features
@@ -95,7 +96,7 @@ RTX 40 or newer. Only the configuration under "Tested only on" above has been tr
 ## Download and installation
 
 1. Get Matus' RC3 or a Faceoff release and read his instructions first (requirements, controller, folders).
-2. Download `nhl27-pc-rc3-plus-v0.1.0.zip` from the [release page](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.0)
+2. Download `nhl27-pc-rc3-plus-v0.1.1.zip` from the [release page](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.1)
    and unpack it into a new folder (not under "Program Files").
 3. **DLSS and frame generation need NVIDIA's DLLs, which are not included** (NVIDIA license). Copy
    `nvngx_dlss.dll` from the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) (v310.9.16 was used) and
