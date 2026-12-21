@@ -10,6 +10,11 @@ See also: [README.md](README.md), [PROJECT_STATUS.md](PROJECT_STATUS.md), [UPSTR
 
 ## [Unreleased]
 
+### Changed
+- **Game patch ED7d** replaces ED7c: the in-game editor now sets the second hidden development bound (G2) to the new
+  rating instead of shifting it. At the pre-season the game sets the shown rating to G2; drafted players that ship with the
+  game kept their database value there, so edited ratings of such prospects fell back. Tested on PC 2026-12-21.
+
 ## [0.1.1] – 2026-12-20
 
 Same `kyty_emulator.exe` as v0.1.0 (no code changes); new game patches and documentation. The zip differs from

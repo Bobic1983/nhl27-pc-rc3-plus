@@ -70,7 +70,7 @@ to Vulkan, and a presentation layer with the game's FSR 3 path. This fork adds:
 | `src/` | emulator source (upstream layout) |
 | `tests/` | unit tests (upstream, plus `FrameGenTests.cpp`) |
 | `tools/nhl27/cfgGlobal.json` | tested configuration of this fork |
-| `tools/nhl27/patches/` | game patch: no sign-in message box, no crash at the Franchise year end (CAP1), Franchise in-game editor unlocked (ED1), edited ratings kept at the season end (ED7c) |
+| `tools/nhl27/patches/` | game patch: no sign-in message box, no crash at the Franchise year end (CAP1), Franchise in-game editor unlocked (ED1), edited ratings kept at the season end and pre-season (ED7d) |
 | `tools/pgo/` | PGO profiles and recipe (upstream) |
 | `docs/` | upstream documentation, the previous README, `BUILDING.md`, `TESTING.md` |
 | `.github/workflows/build.yml` | upstream workflow; does not run for this fork (see Build & Test Status) |
@@ -141,6 +141,7 @@ Test conditions for every statement: Ryzen 7 9800X3D, RTX 5080, 64 GB, Windows 1
 
 ## Recent Changes
 
+- 2026-12-21: game patch ED7d replaces ED7c (G2 set to the new rating; drafted prospects keep edits).
 - 2026-12-20: release v0.1.1 (same exe as v0.1.0): game patches CAP1, ED1, ED7c.
 - 2026-12-09: repository documentation (this file, CHANGELOG, UPSTREAM, AGENTS, BUILDING, TESTING).
 - 2026-12-08: release v0.1.0; release build without local paths in the binary; README for the public fork.

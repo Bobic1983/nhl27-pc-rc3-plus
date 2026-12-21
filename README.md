@@ -63,7 +63,7 @@ Tried and reverted (still in the history): `GR3` late flip, `GR4` free thread, `
 A game patch file `tools/nhl27/patches/nhl27-no-login-message.json` removes the "sign-in required" message box
 that appears because the emulator has no PSN connection. Online play does not work and is not a goal.
 The same file also unlocks the in-game player and team editor in Franchise mode (ED1) and keeps ratings changed there
-from falling back at the end of the season, for skaters and goalies (ED7c), and it prevents a crash at the Franchise
+from falling back at the end of the season, for skaters and goalies, also for drafted prospects at the pre-season (ED7d), and it prevents a crash at the Franchise
 year end when the game misses a junior player record (CAP1). All three were tested on PC; long franchises
 over several seasons are not tested yet. Switch a patch off with `"enabled": false`.
 
