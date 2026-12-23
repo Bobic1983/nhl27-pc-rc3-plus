@@ -1,6 +1,6 @@
 # nhl27-pc-rc3-plus
 
-**Status: published, experimental, in development.** Latest release: [v0.1.1](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.1) (20 December 2026).
+**Status: published, experimental, in development.** Latest release: [v0.1.2](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.2) (23 December 2026).
 See [PROJECT_STATUS.md](PROJECT_STATUS.md) for the detailed state and [CHANGELOG.md](CHANGELOG.md) for the history.
 
 A personal fork of **Matus Riedl's NHL 27 Enhanced** build of the KytyPS5 emulator, based on his release
@@ -96,7 +96,7 @@ RTX 40 or newer. Only the configuration under "Tested only on" above has been tr
 ## Download and installation
 
 1. Get Matus' RC3 or a Faceoff release and read his instructions first (requirements, controller, folders).
-2. Download `nhl27-pc-rc3-plus-v0.1.1.zip` from the [release page](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.1)
+2. Download `nhl27-pc-rc3-plus-v0.1.2.zip` from the [release page](https://github.com/Bobic1983/nhl27-pc-rc3-plus/releases/tag/v0.1.2)
    and unpack it into a new folder (not under "Program Files").
 3. **DLSS and frame generation need NVIDIA's DLLs, which are not included** (NVIDIA license). Copy
    `nvngx_dlss.dll` from the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) (v310.9.16 was used) and

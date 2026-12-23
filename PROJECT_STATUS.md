@@ -24,15 +24,16 @@ one change per test match, and changes that make matches worse are reverted (see
 
 ## Current Version
 
-- Release **v0.1.1**, tag `v0.1.1`, published 2026-12-20: same `kyty_emulator.exe` as v0.1.0, new game patches
-  (CAP1, ED1, ED7c) and documentation.
-- Asset `nhl27-pc-rc3-plus-v0.1.1.zip`, 11,788,686 bytes, SHA-256
-  `ce354dc0bbf6188c6766ca904c4f28fee65a7780532ac6e55518ee818e788691` (locally checked). It differs from the v0.1.0 zip only in
+- Release **v0.1.2**, tag `v0.1.2`, published 2026-12-23: same `kyty_emulator.exe` as v0.1.0, game patch ED7d
+  instead of ED7c.
+- Asset `nhl27-pc-rc3-plus-v0.1.2.zip`, 11,788,636 bytes, SHA-256
+  `85d5837682146900164679d8d1bbc24274fcc1cf0e7e96057bd87e15e0667444` (locally checked). It differs from the v0.1.1 zip only in
   `patches/nhl27-no-login-message.json` and `README.md`.
 - `kyty_emulator.exe` in the zip: SHA-256 starts with `7cdd54948933`; this exact file was play-tested on 2026-12-08.
   The patches were play-tested on the maintainer's own build with the same patch engine (CAP1 2026-12-16, ED1 2026-12-17,
-  ED7c 2026-12-19).
-- Previous: v0.1.0 (2026-12-08, commit `a846b8c1`, zip SHA-256 `d5444f1842a0d3ca7646a91e295340a30629f99e459a9a6ac9a5a2d89460e373`).
+  ED7d 2026-12-21).
+- Previous: v0.1.1 (2026-12-20, commit `77d2841f`, zip SHA-256 `ce354dc0bbf6188c6766ca904c4f28fee65a7780532ac6e55518ee818e788691`),
+  v0.1.0 (2026-12-08, commit `a846b8c1`, zip SHA-256 `d5444f1842a0d3ca7646a91e295340a30629f99e459a9a6ac9a5a2d89460e373`).
 
 ## Upstream Repository
 
@@ -141,6 +142,7 @@ Test conditions for every statement: Ryzen 7 9800X3D, RTX 5080, 64 GB, Windows 1
 
 ## Recent Changes
 
+- 2026-12-23: release v0.1.2 (same exe as v0.1.0): game patch ED7d.
 - 2026-12-21: game patch ED7d replaces ED7c (G2 set to the new rating; drafted prospects keep edits).
 - 2026-12-20: release v0.1.1 (same exe as v0.1.0): game patches CAP1, ED1, ED7c.
 - 2026-12-09: repository documentation (this file, CHANGELOG, UPSTREAM, AGENTS, BUILDING, TESTING).

@@ -10,6 +10,11 @@ See also: [README.md](README.md), [PROJECT_STATUS.md](PROJECT_STATUS.md), [UPSTR
 
 ## [Unreleased]
 
+## [0.1.2] – 2026-12-23
+
+Same `kyty_emulator.exe` as v0.1.0 and v0.1.1 (no code changes). The zip differs from v0.1.1 only in
+`patches/nhl27-no-login-message.json` and `README.md`.
+
 ### Changed
 - **Game patch ED7d** replaces ED7c: the in-game editor now sets the second hidden development bound (G2) to the new
   rating instead of shifting it. At the pre-season the game sets the shown rating to G2; drafted players that ship with the
